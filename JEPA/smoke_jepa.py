@@ -71,6 +71,7 @@ def run(df, out, name, epochs, **model_kw):
     os.makedirs(d, exist_ok=True)
     split = dict(perc_train=0.6, perc_valid=0.2, past_steps=L, future_steps=H, shift=0, skip_step=1,
                  starting_point=None, normalize_per_group=True, scaler='StandardScaler()')
+    ts.dirpath = d   ##as bash_examples/train.py: TimeSeries.load reads the checkpoints from here
     ts.train_model(dirpath=d, split_params=split, batch_size=64, num_workers=0, max_epochs=epochs,
                    patience=epochs, auto_lr_find=False, seed=0)
     ts.save(os.path.join(d, 'model'))
