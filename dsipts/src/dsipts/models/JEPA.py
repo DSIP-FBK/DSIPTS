@@ -5,6 +5,10 @@
 ##   predictor F (causal, one shot)         : z_hat_h = F(context states, a_1..a_h), a_h = known covariates of patch h
 ##   decoder D                              : y_hat (patch h) = D(z_hat_h)
 ## Training: loss(y_hat, y) + jepa_weight * smooth_l1(z_hat_h, sg(LN(E_ema(o_1..o_{past}, o_{past+1}..o_{past+h}))))
+## Two phases as in the JEPA papers (I-JEPA / V-JEPA: self-supervised pretraining then probe or fine-tune; V-JEPA 2-AC:
+## pretrained encoder frozen, action-conditioned predictor trained on top): with pretrain_steps>0 the first
+## pretrain_steps optimizer steps use the latent loss ONLY (the y loss never shapes the representation), then the model
+## is fine-tuned on y (jepa_weight keeps a latent term), optionally freezing the encoder (and the predictor = probe).
 ##
 ## Data leakage guarantees (tested in tests/test_jepa.py):
 ##   - forward() (used by validation and inference) never reads batch['y']: the future observations only enter the
@@ -106,6 +110,8 @@ class JEPA(Base):
                  jepa_weight:float=1.0,
                  var_weight:float=0.0,
                  ema_decay:float=0.996,
+                 pretrain_steps:int=0,
+                 finetune_freeze:str='none',
                  normalization:str='last',
                  revin_eps:float=1e-5,
                  future_num_in_past:Union[List[int],None]=None,
@@ -137,6 +143,12 @@ class JEPA(Base):
             jepa_weight (float): weight of the latent prediction loss. 0 = same network trained on y only (ablation).
             var_weight (float): weight of a VICReg-style variance hinge on the predicted states (anti-collapse), 0 = off.
             ema_decay (float): momentum of the EMA target encoder.
+            pretrain_steps (int): optimizer steps of self-supervised pretraining (latent loss + var_weight term only,
+                the decoder is not trained) before the fine-tuning on y. 0 = joint training from the start. NB the
+                validation metric (loss on y) does not improve while pretraining, so the EarlyStopping patience (in
+                epochs) must exceed the pretraining epochs.
+            finetune_freeze (str): what stays frozen after pretraining: 'none' (full fine-tune), 'encoder' (train
+                predictor + decoder), 'encoder_predictor' (train only the decoder, i.e. a probe of the latent states).
             normalization (str): how the targets enter and leave the network, always with PAST-only statistics.
                 'last' (default) = inputs as they come (the current level is kept), output anchored on the last
                 observed value: y_hat = y_last + D(z), so the untrained model is persistence;
@@ -161,6 +173,14 @@ class JEPA(Base):
         self.jepa_weight = jepa_weight
         self.var_weight = var_weight
         self.ema_decay = ema_decay
+        assert finetune_freeze in ('none','encoder','encoder_predictor'), f'finetune_freeze must be none, encoder or encoder_predictor, got {finetune_freeze}'
+        self.pretrain_steps = int(pretrain_steps)
+        self.finetune_freeze = finetune_freeze
+        if finetune_freeze!='none' and self.pretrain_steps<=0:
+            beauty_string(f'JEPA: finetune_freeze={finetune_freeze} without pretraining freezes randomly initialised modules','info',True)
+        ##optimizer steps done (drives the pretraining -> fine-tuning switch, saved in the checkpoint)
+        self.register_buffer('jepa_step', torch.zeros((), dtype=torch.long))
+        self._freeze_applied = False
         assert normalization in ('last','none','revin'), f'normalization must be last, none or revin, got {normalization}'
         self.normalization = normalization
         self.revin_eps = revin_eps
@@ -355,25 +375,80 @@ class JEPA(Base):
         f = self._prepare(batch)
         return self._decode(self._predict_latents(f), f)
 
+    def _in_pretrain(self)->bool:
+        return int(self.jepa_step) < self.pretrain_steps
+
+    def _predictor_params(self)->list:
+        params = list(self.act_emb.parameters())+list(self.act_proj.parameters())
+        if self.rollout=='causal':
+            params += list(self.ctx_proj.parameters())+[self.pred_pos]+list(self.predictor.parameters())
+        else:
+            params += list(self.step.parameters())+list(self.step_norm.parameters())
+        return params
+
+    def _apply_freeze(self):
+        params = list(self.encoder.parameters())
+        if self.finetune_freeze=='encoder_predictor':
+            params += self._predictor_params()
+        for p in params:
+            p.requires_grad_(False)
+        self._freeze_applied = True
+        beauty_string(f'JEPA: pretraining done after {int(self.jepa_step)} steps, fine-tuning on y with frozen {self.finetune_freeze}','info',True)
+
+    def _latent_trainable(self)->bool:
+        """True when the latent loss has trainable parameters in the current phase"""
+        return self._in_pretrain() or self.finetune_freeze!='encoder_predictor'
+
     def _compute_step_loss(self, batch):
-        if not (self.training and torch.is_grad_enabled()) or (self.jepa_weight<=0 and self.var_weight<=0):
+        if not (self.training and torch.is_grad_enabled()):
+            return super()._compute_step_loss(batch)
+        pre = self._in_pretrain()
+        if (not pre) and self.finetune_freeze!='none' and not self._freeze_applied:
+            self._apply_freeze()
+        lat_w = 1.0 if pre else (self.jepa_weight if self._latent_trainable() else 0.0)
+        var_w = self.var_weight if self._latent_trainable() else 0.0
+        if (not pre) and lat_w<=0 and var_w<=0:
             return super()._compute_step_loss(batch)
         f = self._prepare(batch)
         z_hat = self._predict_latents(f)
         y_hat = self._decode(z_hat, f)
-        loss = self.compute_loss(batch, y_hat)
-        if self.jepa_weight>0:
+        ##pretraining: latent loss only, the decoder (and the y loss) does not shape the representation
+        loss = z_hat.new_zeros(()) if pre else self.compute_loss(batch, y_hat)
+        if lat_w>0:
             lat = F.smooth_l1_loss(z_hat, self._target_latents(batch, f))
-            loss = loss + self.jepa_weight*lat
+            loss = loss + lat_w*lat
             self.log('train_jepa', lat.detach(), on_step=False, on_epoch=True)
-        if self.var_weight>0:
+        if var_w>0:
             std = torch.sqrt(z_hat.reshape(-1, self.d_model).var(0)+1e-4)
-            loss = loss + self.var_weight*torch.relu(1.0-std).mean()
+            loss = loss + var_w*torch.relu(1.0-std).mean()
         return loss, y_hat
+
+    def validation_step(self, batch, batch_idx):
+        out = super().validation_step(batch, batch_idx)
+        if self.pretrain_steps>0 or self.jepa_weight>0:
+            ##monitoring only (selection stays on the y loss): latent error of the predictor on validation
+            f = self._prepare(batch)
+            lat = F.smooth_l1_loss(self._predict_latents(f), self._target_latents(batch, f))
+            self.log('val_jepa', lat.detach(), on_step=False, on_epoch=True, sync_dist=True)
+        return out
+
+    def on_train_start(self):
+        if self.pretrain_steps<=0 or self.trainer is None:
+            return
+        n = getattr(self.trainer, 'num_training_batches', None)
+        if isinstance(n, (int, float)) and n not in (0, float('inf')):
+            ep = self.pretrain_steps/n
+            beauty_string(f'JEPA: {self.pretrain_steps} pretraining steps = {ep:.1f} epochs; the y validation loss is flat meanwhile, keep the EarlyStopping patience above it','info',True)
+            for cb in getattr(self.trainer, 'callbacks', []):
+                if cb.__class__.__name__=='EarlyStopping' and getattr(cb, 'patience', 1e9) <= ep:
+                    beauty_string(f'JEPA WARNING: EarlyStopping patience {cb.patience} <= pretraining epochs {ep:.1f}: training may stop before the fine-tuning','info',True)
 
     @torch.no_grad()
     def on_train_batch_end(self, outputs, batch, batch_idx):
-        if self.jepa_weight<=0:
+        pre = self._in_pretrain()
+        self.jepa_step += 1
+        ##the EMA target follows the encoder only while it is trained with the latent loss
+        if not (pre or (self.jepa_weight>0 and self.finetune_freeze=='none')):
             return
         m = self.ema_decay
         for pt, po in zip(self.target_encoder.parameters(), self.encoder.parameters()):

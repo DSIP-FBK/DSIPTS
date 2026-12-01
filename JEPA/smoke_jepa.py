@@ -91,17 +91,29 @@ def run(df, out, name, epochs, seed=0, patience=5, **model_kw):
     mae = float((res['y']-res['y_pred']).abs().mean())
     mae_naive = float((res['y']-res['y_last']).abs().mean())
     by_lag = res.assign(e=(res['y']-res['y_pred']).abs(), n=(res['y']-res['y_last']).abs()).groupby('lag')[['e', 'n']].mean()
-    return dict(name=name, seed=seed, epochs_run=int(ts.model.count_epoch), mae=mae, mae_naive=mae_naive, mase=mae/mae_naive, reload_ok=reload_ok,
+    return dict(name=name, seed=seed, epochs_run=int(len(pd.read_csv(os.path.join(d, 'loss.csv')))), mae=mae, mae_naive=mae_naive, mase=mae/mae_naive, reload_ok=reload_ok,
                 mase_lag1=float(by_lag['e'].iloc[0]/by_lag['n'].iloc[0]),
                 mase_lagH=float(by_lag['e'].iloc[-1]/by_lag['n'].iloc[-1]), n_rows=len(res))
 
 
-##variant name -> model kwargs: every normalization x {causal, recurrent, no JEPA (ablation)}
+##variant name -> model kwargs. Grid 1 (jepa_smoke2): normalization x {causal, recurrent, no JEPA}.
+##Grid 2 (jepa_smoke3, normalization='last'): joint training vs pretraining (latent loss only) + fine-tuning on y
+##as in the JEPA papers, with full fine-tune / frozen encoder / probe (frozen encoder and predictor)
+PRETRAIN_STEPS = 3000   ##~10 epochs with the default data (12 series x 3000 steps, batch 64)
 VARIANTS = {}
 for _norm in ['last', 'none', 'revin']:
     VARIANTS[f'causal_{_norm}'] = dict(rollout='causal', jepa_weight=1.0, normalization=_norm)
     VARIANTS[f'recurrent_{_norm}'] = dict(rollout='recurrent', jepa_weight=1.0, normalization=_norm)
     VARIANTS[f'nojepa_{_norm}'] = dict(rollout='causal', jepa_weight=0.0, normalization=_norm)
+for _r in ['causal', 'recurrent']:
+    VARIANTS[f'{_r}_joint'] = dict(rollout=_r, jepa_weight=1.0, normalization='last')
+    VARIANTS[f'{_r}_nojepa'] = dict(rollout=_r, jepa_weight=0.0, normalization='last')
+    VARIANTS[f'{_r}_pre_ft'] = dict(rollout=_r, jepa_weight=0.0, normalization='last',
+                                    pretrain_steps=PRETRAIN_STEPS, finetune_freeze='none')
+    VARIANTS[f'{_r}_pre_frozenenc'] = dict(rollout=_r, jepa_weight=0.0, normalization='last',
+                                           pretrain_steps=PRETRAIN_STEPS, finetune_freeze='encoder')
+    VARIANTS[f'{_r}_pre_probe'] = dict(rollout=_r, jepa_weight=0.0, normalization='last',
+                                       pretrain_steps=PRETRAIN_STEPS, finetune_freeze='encoder_predictor')
 
 
 if __name__ == '__main__':

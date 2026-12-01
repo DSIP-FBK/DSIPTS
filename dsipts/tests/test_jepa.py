@@ -167,3 +167,49 @@ def test_ablation_no_jepa():
     b = make_batch()
     loss, _ = m._compute_step_loss(b)
     assert torch.isfinite(loss)
+
+
+def _grads(params):
+    return [p.grad is not None and bool(p.grad.abs().sum() > 0) for p in params]
+
+
+def test_pretrain_phase_latent_only():
+    """pretraining: the y loss is absent (decoder gets no gradient), the encoder learns from the latent loss"""
+    m = make_model(pretrain_steps=2).train()
+    b = make_batch()
+    loss, _ = m._compute_step_loss(b)
+    loss.backward()
+    assert not any(_grads(m.decoder.parameters())), 'decoder trained during pretraining'
+    assert any(_grads(m.encoder.parameters())) and any(_grads(m._predictor_params()))
+    b2 = dict(b); b2['y'] = b['y'].clone(); b2['y'][:] = 0.0   # y enters only through the latent targets
+    m.zero_grad(); l2, _ = m._compute_step_loss(b2)
+    assert not torch.allclose(loss, l2)
+
+
+@pytest.mark.parametrize('freeze', ['none', 'encoder', 'encoder_predictor'])
+def test_finetune_phase_and_freeze(freeze):
+    m = make_model(pretrain_steps=2, finetune_freeze=freeze, jepa_weight=0.5).train()
+    b = make_batch()
+    for i in range(2):                       # two pretraining steps
+        assert m._in_pretrain()
+        m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward()
+        m.on_train_batch_end(None, b, i)
+    assert not m._in_pretrain() and int(m.jepa_step) == 2
+    t0 = [p.clone() for p in m.target_encoder.parameters()]
+    m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward()
+    assert any(_grads(m.decoder.parameters())), 'decoder not trained in fine-tuning'
+    enc, pred = any(_grads(m.encoder.parameters())), any(_grads(m._predictor_params()))
+    assert enc == (freeze == 'none')
+    assert pred == (freeze != 'encoder_predictor')
+    m.on_train_batch_end(None, b, 2)
+    ema_moved = any(not torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters()))
+    assert ema_moved == (freeze == 'none')
+
+
+def test_pretrain_checkpoint_state():
+    """the step counter is saved with the weights (resume keeps the phase)"""
+    m = make_model(pretrain_steps=5)
+    m.jepa_step += 3
+    m2 = make_model(pretrain_steps=5)
+    m2.load_state_dict(m.state_dict())
+    assert int(m2.jepa_step) == 3
