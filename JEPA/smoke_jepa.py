@@ -5,10 +5,11 @@ Global forecaster on synthetic series with a hidden state driven by a known-futu
     x_t = a x_{t-1} + b u_t          hidden state, per-series a, b
     y_t = x_t + daily cycle + level + noise                 target
     cov   = x + noise                                       past-only covariate
-plus the calendar (hour, categorical past + future). Runs JEPA causal, JEPA recurrent and the ablation
-jepa_weight=0, reloads the saved model, and compares test MAE with persistence (last observed value).
+plus the calendar (hour, categorical past + future). One variant (normalization x causal / recurrent / jepa_weight=0)
+and one seed per call: trains, reloads the saved model, compares test MAE with persistence (last observed value).
 
-    python smoke_jepa.py --out /path/to/tmp_dir [--epochs 5] [--groups 12] [--length 3000]
+    python smoke_jepa.py --out DIR --variant recurrent_last --seed 0 [--epochs 30 --patience 5]
+    python smoke_jepa.py --out DIR --aggregate
 """
 import argparse
 import json
@@ -16,6 +17,7 @@ import os
 
 import numpy as np
 import pandas as pd
+import torch
 
 from dsipts import TimeSeries, JEPA
 
@@ -50,7 +52,7 @@ def build_ts(df:pd.DataFrame, name:str)->TimeSeries:
     return ts
 
 
-def run(df, out, name, epochs, **model_kw):
+def run(df, out, name, epochs, seed=0, patience=5, **model_kw):
     ts = build_ts(df, name)
     mc = dict(past_steps=L, future_steps=H, past_channels=len(ts.past_variables),
               future_channels=len(ts.future_variables),
@@ -65,15 +67,16 @@ def run(df, out, name, epochs, **model_kw):
               dropout_rate=0.1, n_context_tokens=4)
     mc.update(model_kw)
     optim_config = dict(lr=1e-3, weight_decay=1e-4)
+    torch.manual_seed(seed)   ##the weights are initialised here, before train_model seeds everything
     ts.set_model(JEPA(**mc, optim_config=optim_config, scheduler_config=None, verbose=False),
                  config=dict(model_configs=mc, optim_config=optim_config, scheduler_config=None))
-    d = os.path.join(out, name)
+    d = os.path.join(out, f'{name}_s{seed}')
     os.makedirs(d, exist_ok=True)
     split = dict(perc_train=0.6, perc_valid=0.2, past_steps=L, future_steps=H, shift=0, skip_step=1,
                  starting_point=None, normalize_per_group=True, scaler='StandardScaler()')
     ts.dirpath = d   ##as bash_examples/train.py: TimeSeries.load reads the checkpoints from here
     ts.train_model(dirpath=d, split_params=split, batch_size=64, num_workers=0, max_epochs=epochs,
-                   patience=epochs, auto_lr_find=False, seed=0)
+                   patience=patience, auto_lr_find=False, seed=seed)
     ts.save(os.path.join(d, 'model'))
     res = ts.inference_on_set(batch_size=256, num_workers=0, set='test')
 
@@ -88,26 +91,46 @@ def run(df, out, name, epochs, **model_kw):
     mae = float((res['y']-res['y_pred']).abs().mean())
     mae_naive = float((res['y']-res['y_last']).abs().mean())
     by_lag = res.assign(e=(res['y']-res['y_pred']).abs(), n=(res['y']-res['y_last']).abs()).groupby('lag')[['e', 'n']].mean()
-    return dict(name=name, mae=mae, mae_naive=mae_naive, mase=mae/mae_naive, reload_ok=reload_ok,
+    return dict(name=name, seed=seed, epochs_run=int(ts.model.count_epoch), mae=mae, mae_naive=mae_naive, mase=mae/mae_naive, reload_ok=reload_ok,
                 mase_lag1=float(by_lag['e'].iloc[0]/by_lag['n'].iloc[0]),
                 mase_lagH=float(by_lag['e'].iloc[-1]/by_lag['n'].iloc[-1]), n_rows=len(res))
+
+
+##variant name -> model kwargs: every normalization x {causal, recurrent, no JEPA (ablation)}
+VARIANTS = {}
+for _norm in ['last', 'none', 'revin']:
+    VARIANTS[f'causal_{_norm}'] = dict(rollout='causal', jepa_weight=1.0, normalization=_norm)
+    VARIANTS[f'recurrent_{_norm}'] = dict(rollout='recurrent', jepa_weight=1.0, normalization=_norm)
+    VARIANTS[f'nojepa_{_norm}'] = dict(rollout='causal', jepa_weight=0.0, normalization=_norm)
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
-    ap.add_argument('--epochs', type=int, default=5)
+    ap.add_argument('--variant', default=None, help=f'one of {list(VARIANTS)}; omit with --aggregate')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--epochs', type=int, default=30)
+    ap.add_argument('--patience', type=int, default=5)
     ap.add_argument('--groups', type=int, default=12)
     ap.add_argument('--length', type=int, default=3000)
+    ap.add_argument('--aggregate', action='store_true', help='collect results/*.json into one table')
     args = ap.parse_args()
-    df = make_data(args.groups, args.length)
-    results = [run(df, args.out, 'jepa_causal', args.epochs, rollout='causal', jepa_weight=1.0),
-               run(df, args.out, 'jepa_recurrent', args.epochs, rollout='recurrent', jepa_weight=1.0),
-               run(df, args.out, 'no_jepa', args.epochs, rollout='causal', jepa_weight=0.0),
-               run(df, args.out, 'jepa_recurrent_revin', args.epochs, rollout='recurrent', jepa_weight=1.0,
-                   normalization='revin')]
-    tab = pd.DataFrame(results)
-    print(tab.to_string(index=False))
-    tab.to_csv(os.path.join(args.out, 'smoke_jepa_results.csv'), index=False)
-    with open(os.path.join(args.out, 'smoke_jepa_results.json'), 'w') as f:
-        json.dump(results, f, indent=1)
+    rdir = os.path.join(args.out, 'results')
+    os.makedirs(rdir, exist_ok=True)
+    if args.aggregate:
+        rows = []
+        for fn in sorted(os.listdir(rdir)):
+            with open(os.path.join(rdir, fn)) as f:
+                rows.append(json.load(f))
+        tab = pd.DataFrame(rows)
+        tab.to_csv(os.path.join(args.out, 'smoke_jepa_all.csv'), index=False)
+        agg = tab.groupby('name')[['mase', 'mase_lag1', 'mase_lagH', 'epochs_run']].agg(['mean', 'std']).round(4)
+        print(agg.sort_values(('mase', 'mean')).to_string())
+        print('reload_ok everywhere:', bool(tab['reload_ok'].all()), '| runs:', len(tab))
+    else:
+        df = make_data(args.groups, args.length)   ##same data for every variant / seed (data seed fixed)
+        res = run(df, args.out, args.variant, args.epochs, seed=args.seed, patience=args.patience,
+                  **VARIANTS[args.variant])
+        print(res)
+        with open(os.path.join(rdir, f'{args.variant}_s{args.seed}.json'), 'w') as f:
+            json.dump(res, f, indent=1)
