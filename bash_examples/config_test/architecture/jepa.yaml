@@ -1,6 +1,6 @@
 # @package _global_
 # JEPA-AC: action-conditioned JEPA, the known future covariates are the actions driving the latent state.
-# See dsipts/src/dsipts/models/JEPA.py and JEPA/DESIGN.md.
+# See dsipts/src/dsipts/models/JEPA.py.
 # Requirements: targets among the past variables (check: true), split_params.shift: 0, no target in the future
 # variables (silly: false). past_steps / future_steps not multiple of patch_len are padded.
 

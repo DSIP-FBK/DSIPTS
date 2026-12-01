@@ -1,5 +1,4 @@
 ## JEPA-AC: action-conditioned Joint Embedding Predictive Architecture for forecasting with known future covariates.
-## Design notes: JEPA/DESIGN.md in the TS repository.
 ##
 ## The known-future covariates play the role of the ACTIONS of an action-conditioned world model (V-JEPA 2-AC style):
 ##   state encoder E (causal over patches)  : s_k = E(o_1..o_k), o_k = observations of patch k
