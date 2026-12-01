@@ -1,0 +1,140 @@
+"""Leakage and causality tests for the JEPA model (a few seconds on CPU, no training).
+
+Run: cd dsipts && .venv/bin/python -m pytest tests/test_jepa.py -q
+"""
+import pytest
+import torch
+
+from dsipts import JEPA
+
+B, L, H = 4, 40, 20          # L, H not multiple of patch_len=8 -> padding paths are exercised
+P = 8
+# past variables: [cov_past_only, temp (also future), load (target), wind (also future)]
+PAST = ['cov', 'temp', 'load', 'wind']
+FUT = ['wind', 'temp', 'solar_fc']            # solar_fc is future only
+CAT_PAST = ['hour', 'event']                  # event is past-only
+CAT_FUT = ['dow', 'hour']                     # dow is future only
+CARD = {'hour': 24, 'event': 3, 'dow': 7}
+
+
+def make_model(rollout='causal', **kw):
+    torch.manual_seed(0)
+    m = JEPA(verbose=False, past_steps=L, future_steps=H, past_channels=len(PAST), future_channels=len(FUT),
+             out_channels=1, embs_past=[CARD[c] for c in CAT_PAST], embs_fut=[CARD[c] for c in CAT_FUT],
+             quantiles=[0.1, 0.5, 0.9], patch_len=P, d_model=32, n_head=4, d_ff=64, n_layer_encoder=2,
+             n_layer_predictor=2, dropout_rate=0.0, n_context_tokens=3, rollout=rollout,
+             future_num_in_past=[PAST.index(v) if v in PAST else -1 for v in FUT],
+             future_cat_in_past=[CAT_PAST.index(v) if v in CAT_PAST else -1 for v in CAT_FUT], **kw)
+    return m
+
+
+def make_batch():
+    g = torch.Generator().manual_seed(1)
+    return {
+        'x_num_past': torch.randn(B, L, len(PAST), generator=g),
+        'x_num_future': torch.randn(B, H, len(FUT), generator=g),
+        'x_cat_past': torch.stack([torch.randint(0, CARD[c], (B, L), generator=g) for c in CAT_PAST], -1),
+        'x_cat_future': torch.stack([torch.randint(0, CARD[c], (B, H), generator=g) for c in CAT_FUT], -1),
+        'y': torch.randn(B, H, 1, generator=g),
+        'idx_target': torch.tensor([[PAST.index('load')]]*B),
+    }
+
+
+@pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
+def test_shape(rollout):
+    m = make_model(rollout).eval()
+    out = m(make_batch())
+    assert out.shape == (B, H, 1, 3)
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
+def test_forward_ignores_y(rollout):
+    m = make_model(rollout).eval()
+    b = make_batch()
+    out1 = m(b)
+    b2 = dict(b); b2['y'] = b['y']*100+7
+    assert torch.equal(out1, m(b2))
+    b3 = dict(b); del b3['y']
+    assert torch.equal(out1, m(b3))
+
+
+@pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
+def test_causal_in_future_covariates(rollout):
+    """changing the covariates from patch k on must not change the forecast of the patches before k"""
+    m = make_model(rollout).eval()
+    b = make_batch()
+    out1 = m(b)
+    for k in range(1, (H+P-1)//P):
+        b2 = dict(b)
+        xf = b['x_num_future'].clone(); xf[:, k*P:] += 5.0
+        cf = b['x_cat_future'].clone(); cf[:, k*P:] = (cf[:, k*P:]+1) % 7
+        b2['x_num_future'], b2['x_cat_future'] = xf, cf
+        out2 = m(b2)
+        assert torch.allclose(out1[:, :k*P], out2[:, :k*P], atol=1e-6), f'patch < {k} changed'
+        assert not torch.allclose(out1[:, k*P:], out2[:, k*P:]), 'future covariates have no effect'
+
+
+def test_revin_uses_past_only():
+    """same past, different future y: same normalisation and same forecast; shifting the past level shifts it"""
+    m = make_model().eval()
+    b = make_batch()
+    out1 = m(b)
+    b2 = dict(b); x = b['x_num_past'].clone(); x[:, :, PAST.index('load')] += 10.0
+    b2['x_num_past'] = x
+    out2 = m(b2)
+    assert torch.allclose(out2, out1+10.0, atol=1e-4)
+
+
+def test_refuses_target_in_future():
+    m = make_model().eval()
+    b = make_batch(); b['idx_target_future'] = torch.tensor([[0]]*B)
+    with pytest.raises(AssertionError):
+        m(b)
+
+
+def test_refuses_shifted_future():
+    m = make_model().eval()
+    b = make_batch(); b['x_num_future'] = torch.randn(B, H+2, len(FUT))
+    with pytest.raises(AssertionError):
+        m(b)
+
+
+@pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
+def test_train_step_and_ema(rollout):
+    m = make_model(rollout, var_weight=0.1).train()
+    b = make_batch()
+    t0 = [p.clone() for p in m.target_encoder.parameters()]
+    loss, y_hat = m._compute_step_loss(b)
+    loss.backward()
+    assert all(p.grad is None for p in m.target_encoder.parameters()), 'gradient reached the EMA target encoder'
+    assert m.encoder.proj.weight.grad is not None and m.act_proj.weight.grad is not None
+    with torch.no_grad():
+        for p in m.encoder.parameters():
+            p.add_(0.01)
+    m.on_train_batch_end(None, b, 0)
+    assert any(not torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters())), 'EMA not updated'
+    # validation path: plain loss on y, no latent term
+    m.eval()
+    with torch.no_grad():
+        lv, _ = m._compute_step_loss(b)
+        assert torch.allclose(lv, m.compute_loss(b, m(b)))
+
+
+def test_target_latents_causal_in_y():
+    """the EMA target of future patch h only sees y up to patch h"""
+    m = make_model().train()
+    b = make_batch()
+    f = m._prepare(b)
+    z1 = m._target_latents(b, f)
+    b2 = dict(b); y = b['y'].clone(); y[:, P:] += 3.0; b2['y'] = y
+    z2 = m._target_latents(b2, m._prepare(b2))
+    assert torch.allclose(z1[:, :1], z2[:, :1], atol=1e-6)
+    assert not torch.allclose(z1[:, 1:], z2[:, 1:])
+
+
+def test_ablation_no_jepa():
+    m = make_model(jepa_weight=0.0).train()
+    b = make_batch()
+    loss, _ = m._compute_step_loss(b)
+    assert torch.isfinite(loss)

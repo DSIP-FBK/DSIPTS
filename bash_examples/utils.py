@@ -1,4 +1,4 @@
-from dsipts import RNN, Chronos2, LinearTS, Persistent, D3VAE, DilatedConv, TFT, Informer,VVA,VQVAEA,CrossFormer,Autoformer,PatchTST,Diffusion,DilatedConvED,TIDE,ITransformer,TimeXER,beauty_string, TTM,Samformer,Duet, Simple,TimesNet,TimeKAN,ModernTCN,Timestral,GroupedTransformer
+from dsipts import RNN, Chronos2, LinearTS, Persistent, D3VAE, DilatedConv, TFT, Informer,VVA,VQVAEA,CrossFormer,Autoformer,PatchTST,Diffusion,DilatedConvED,TIDE,ITransformer,TimeXER,beauty_string, TTM,Samformer,Duet, Simple,TimesNet,TimeKAN,ModernTCN,Timestral,GroupedTransformer,JEPA
 import numpy as np
 from sklearn.metrics import mean_squared_error
 import os
@@ -165,6 +165,11 @@ def select_model(conf, model_conf, ts):
                           optim_config=conf.optim_config,
                           scheduler_config=conf.scheduler_config, 
                           verbose=ts.verbose )
+    elif conf.model.type == 'jepa':
+        model =  JEPA(**model_conf, 
+                          optim_config=conf.optim_config,
+                          scheduler_config=conf.scheduler_config, 
+                          verbose=ts.verbose )
     else:
         model = None
         beauty_string(f"Not a valid model { conf.model.type}-{conf.ts.name}-{conf.ts.version}",'block',ts.verbose)
@@ -235,6 +240,8 @@ def load_model(ts,conf):
         ts.load(Timestral, os.path.join(conf.train_config.dirpath,'model'), load_last=conf.inference.load_last)
     elif conf.model.type == 'grouped_transformer':
         ts.load(GroupedTransformer, os.path.join(conf.train_config.dirpath,'model'), load_last=conf.inference.load_last)
+    elif conf.model.type == 'jepa':
+        ts.load(JEPA, os.path.join(conf.train_config.dirpath,'model'), load_last=conf.inference.load_last)
     else:
         beauty_string('NO VALID MODEL FOUND','block',ts.verbose)
         loaded=False

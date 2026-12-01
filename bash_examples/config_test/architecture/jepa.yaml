@@ -1,0 +1,42 @@
+# @package _global_
+# JEPA-AC: action-conditioned JEPA, the known future covariates are the actions driving the latent state.
+# See dsipts/src/dsipts/models/JEPA.py and JEPA/DESIGN.md.
+# Requirements: targets among the past variables (check: true), split_params.shift: 0, no target in the future
+# variables (silly: false). past_steps / future_steps not multiple of patch_len are padded.
+
+model:
+  type: 'jepa'
+  retrain: true
+  restart: false
+ts:
+  name: 'test'
+  version: 1
+  enrich: ['hour']
+  use_covariates: true
+  use_future_covariates: true
+  silly: false
+
+model_configs:
+  emb_dim: 16
+  patch_len: 8
+  d_model: 64
+  n_head: 4
+  d_ff: 128
+  n_layer_encoder: 2
+  n_layer_predictor: 2
+  dropout_rate: 0.1
+  n_context_tokens: 4
+  rollout: 'causal'        # causal (one shot) | recurrent
+  jepa_weight: 1.0         # 0 = same network trained on y only (ablation)
+  var_weight: 0.0          # VICReg-style variance hinge on the predicted states
+  ema_decay: 0.996
+  use_revin: true
+  future_num_in_past: null # dataset dependent, filled by train.py
+  future_cat_in_past: null # dataset dependent, filled by train.py
+  optim: torch.optim.AdamW
+  persistence_weight: 0.0
+  loss_type: 'l1'
+  quantiles: [0.1,0.5,0.9]
+train_config:
+  batch_size: 32
+  max_epochs: 1
