@@ -17,7 +17,10 @@ CAT_FUT = ['dow', 'hour']                     # dow is future only
 CARD = {'hour': 24, 'event': 3, 'dow': 7}
 
 
-def make_model(rollout='causal', **kw):
+NORMS = ['last', 'none', 'revin']
+
+
+def make_model(rollout='causal', randomize_head=True, **kw):
     torch.manual_seed(0)
     m = JEPA(verbose=False, past_steps=L, future_steps=H, past_channels=len(PAST), future_channels=len(FUT),
              out_channels=1, embs_past=[CARD[c] for c in CAT_PAST], embs_fut=[CARD[c] for c in CAT_FUT],
@@ -25,6 +28,10 @@ def make_model(rollout='causal', **kw):
              n_layer_predictor=2, dropout_rate=0.0, n_context_tokens=3, rollout=rollout,
              future_num_in_past=[PAST.index(v) if v in PAST else -1 for v in FUT],
              future_cat_in_past=[CAT_PAST.index(v) if v in CAT_PAST else -1 for v in CAT_FUT], **kw)
+    if randomize_head:
+        ##normalization='last' starts from a zero output layer (= persistence): give it weights so that the
+        ##tests can see the effect of the inputs
+        torch.nn.init.normal_(m.decoder[-1].weight, std=0.1)
     return m
 
 
@@ -48,9 +55,10 @@ def test_shape(rollout):
     assert torch.isfinite(out).all()
 
 
+@pytest.mark.parametrize('norm', NORMS)
 @pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
-def test_forward_ignores_y(rollout):
-    m = make_model(rollout).eval()
+def test_forward_ignores_y(rollout, norm):
+    m = make_model(rollout, normalization=norm).eval()
     b = make_batch()
     out1 = m(b)
     b2 = dict(b); b2['y'] = b['y']*100+7
@@ -59,10 +67,11 @@ def test_forward_ignores_y(rollout):
     assert torch.equal(out1, m(b3))
 
 
+@pytest.mark.parametrize('norm', NORMS)
 @pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
-def test_causal_in_future_covariates(rollout):
+def test_causal_in_future_covariates(rollout, norm):
     """changing the covariates from patch k on must not change the forecast of the patches before k"""
-    m = make_model(rollout).eval()
+    m = make_model(rollout, normalization=norm).eval()
     b = make_batch()
     out1 = m(b)
     for k in range(1, (H+P-1)//P):
@@ -76,14 +85,33 @@ def test_causal_in_future_covariates(rollout):
 
 
 def test_revin_uses_past_only():
-    """same past, different future y: same normalisation and same forecast; shifting the past level shifts it"""
-    m = make_model().eval()
+    """revin: shifting the past level shifts the forecast by the same amount (statistics from the past only)"""
+    m = make_model(normalization='revin').eval()
     b = make_batch()
     out1 = m(b)
     b2 = dict(b); x = b['x_num_past'].clone(); x[:, :, PAST.index('load')] += 10.0
     b2['x_num_past'] = x
     out2 = m(b2)
     assert torch.allclose(out2, out1+10.0, atol=1e-4)
+
+
+def test_last_anchor_starts_from_persistence():
+    """normalization='last': the untrained model returns the last observed value for every step and quantile"""
+    m = make_model(normalization='last', randomize_head=False).eval()
+    b = make_batch()
+    out = m(b)
+    last = b['x_num_past'][:, -1, PAST.index('load')].view(B, 1, 1, 1).expand_as(out)
+    assert torch.allclose(out, last)
+
+
+def test_last_keeps_level_in_inputs():
+    """normalization='last' does not normalise the inputs: the encoder sees the level"""
+    m = make_model(normalization='last').eval()
+    b = make_batch()
+    f1 = m._prepare(b)
+    b2 = dict(b); x = b['x_num_past'].clone(); x[:, :, PAST.index('load')] += 10.0; b2['x_num_past'] = x
+    f2 = m._prepare(b2)
+    assert torch.allclose(f2['obs_past'][..., 0], f1['obs_past'][..., 0]+10.0)
 
 
 def test_refuses_target_in_future():
@@ -100,9 +128,10 @@ def test_refuses_shifted_future():
         m(b)
 
 
+@pytest.mark.parametrize('norm', NORMS)
 @pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
-def test_train_step_and_ema(rollout):
-    m = make_model(rollout, var_weight=0.1).train()
+def test_train_step_and_ema(rollout, norm):
+    m = make_model(rollout, normalization=norm, var_weight=0.1).train()
     b = make_batch()
     t0 = [p.clone() for p in m.target_encoder.parameters()]
     loss, y_hat = m._compute_step_loss(b)

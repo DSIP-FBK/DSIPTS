@@ -10,7 +10,7 @@
 ##   - forward() (used by validation and inference) never reads batch['y']: the future observations only enter the
 ##     EMA target encoder, inside _compute_step_loss, in training mode;
 ##   - predictor and state encoder are causal over patches: z_hat_h depends on the past and on a_<=h only;
-##   - the instance normalisation (RevIN) uses statistics of the PAST window only;
+##   - the normalisation / anchoring of the targets uses the PAST window only (last value, or mean/std);
 ##   - the model refuses a target among the future variables (idx_target_future) and shifted future windows.
 
 import copy
@@ -106,7 +106,7 @@ class JEPA(Base):
                  jepa_weight:float=1.0,
                  var_weight:float=0.0,
                  ema_decay:float=0.996,
-                 use_revin:bool=True,
+                 normalization:str='last',
                  revin_eps:float=1e-5,
                  future_num_in_past:Union[List[int],None]=None,
                  future_cat_in_past:Union[List[int],None]=None,
@@ -137,8 +137,12 @@ class JEPA(Base):
             jepa_weight (float): weight of the latent prediction loss. 0 = same network trained on y only (ablation).
             var_weight (float): weight of a VICReg-style variance hinge on the predicted states (anti-collapse), 0 = off.
             ema_decay (float): momentum of the EMA target encoder.
-            use_revin (bool): per-window instance normalisation of the targets with PAST-only statistics.
-            revin_eps (float): added to the instance variance.
+            normalization (str): how the targets enter and leave the network, always with PAST-only statistics.
+                'last' (default) = inputs as they come (the current level is kept), output anchored on the last
+                observed value: y_hat = y_last + D(z), so the untrained model is persistence;
+                'none' = inputs and output as they come;
+                'revin' = per-window instance normalisation (past mean / std), inverted on the output.
+            revin_eps (float): added to the instance variance (normalization='revin').
             future_num_in_past (List[int], optional): for each future numerical variable, its index among the past
                 variables (-1 if it is not a past variable). Built from the variable NAMES by bash_examples/train.py.
                 Without it the past values of the known covariates are treated as past-only covariates.
@@ -157,7 +161,8 @@ class JEPA(Base):
         self.jepa_weight = jepa_weight
         self.var_weight = var_weight
         self.ema_decay = ema_decay
-        self.use_revin = use_revin
+        assert normalization in ('last','none','revin'), f'normalization must be last, none or revin, got {normalization}'
+        self.normalization = normalization
         self.revin_eps = revin_eps
         self.pad_past = (-self.past_steps) % P
         self.pad_fut = (-self.future_steps) % P
@@ -211,6 +216,10 @@ class JEPA(Base):
 
         self.decoder = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Dropout(dropout_rate),
                                      nn.Linear(d_ff, P*Ct*self.mul))
+        if normalization=='last':
+            ##zero output layer: the untrained model is exactly persistence, training learns the deviation from it
+            nn.init.zeros_(self.decoder[-1].weight)
+            nn.init.zeros_(self.decoder[-1].bias)
 
     def can_be_compiled(self):
         return False
@@ -235,12 +244,16 @@ class JEPA(Base):
 
         ##instance normalisation of the targets, PAST statistics only
         y_past = xp[:, :, idx_t]
-        if self.use_revin:
+        ##loc / scale normalise the target inputs; out_loc / out_scale bring the decoder output back (or anchor it)
+        loc = torch.zeros_like(y_past[:, :1])
+        scale = torch.ones_like(y_past[:, :1])
+        out_loc = out_scale = None
+        if self.normalization=='revin':
             loc = y_past.mean(1, keepdim=True)
             scale = torch.sqrt(y_past.var(1, keepdim=True, unbiased=False)+self.revin_eps)
-        else:
-            loc = torch.zeros_like(y_past[:, :1])
-            scale = torch.ones_like(y_past[:, :1])
+            out_loc, out_scale = loc, scale
+        elif self.normalization=='last':
+            out_loc = y_past[:, -1:]
 
         xf = batch.get('x_num_future', None)
         if Cf>0:
@@ -292,7 +305,7 @@ class JEPA(Base):
             act = F.pad(act, (0, 0, 0, self.pad_fut))
             if kcat_fut is not None:
                 kcat_fut = torch.cat([kcat_fut, torch.tensor([c+1 for c in self.known_cards], device=dev).view(1, 1, -1).expand(B, self.pad_fut, -1)], 1)
-        return dict(B=B, loc=loc, scale=scale, obs_past=obs_past, kcat_past=kcat_past, pcat_past=pcat_past,
+        return dict(B=B, loc=loc, scale=scale, out_loc=out_loc, out_scale=out_scale, obs_past=obs_past, kcat_past=kcat_past, pcat_past=pcat_past,
                     kcat_fut=kcat_fut, xf=xf, act=_patchify(act, P))
 
     def _predict_latents(self, f:dict)->torch.Tensor:
@@ -311,8 +324,9 @@ class JEPA(Base):
     def _decode(self, z:torch.Tensor, f:dict)->torch.Tensor:
         B = f['B']
         res = self.decoder(z).reshape(B, self.n_f*self.patch_len, self.out_channels, self.mul)[:, :self.future_steps]
-        if self.use_revin:
-            res = self.rescale_output(res, loc=f['loc'].unsqueeze(-1), scale=f['scale'].unsqueeze(-1))
+        if f['out_loc'] is not None or f['out_scale'] is not None:
+            res = self.rescale_output(res, loc=f['out_loc'].unsqueeze(-1) if f['out_loc'] is not None else None,
+                                      scale=f['out_scale'].unsqueeze(-1) if f['out_scale'] is not None else None)
         return res
 
     @torch.no_grad()

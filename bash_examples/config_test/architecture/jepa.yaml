@@ -30,7 +30,7 @@ model_configs:
   jepa_weight: 1.0         # 0 = same network trained on y only (ablation)
   var_weight: 0.0          # VICReg-style variance hinge on the predicted states
   ema_decay: 0.996
-  use_revin: true
+  normalization: last      # last (anchor on the last observed value, level kept) | none | revin
   future_num_in_past: null # dataset dependent, filled by train.py
   future_cat_in_past: null # dataset dependent, filled by train.py
   optim: torch.optim.AdamW

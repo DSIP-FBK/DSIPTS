@@ -103,7 +103,9 @@ if __name__ == '__main__':
     df = make_data(args.groups, args.length)
     results = [run(df, args.out, 'jepa_causal', args.epochs, rollout='causal', jepa_weight=1.0),
                run(df, args.out, 'jepa_recurrent', args.epochs, rollout='recurrent', jepa_weight=1.0),
-               run(df, args.out, 'no_jepa', args.epochs, rollout='causal', jepa_weight=0.0)]
+               run(df, args.out, 'no_jepa', args.epochs, rollout='causal', jepa_weight=0.0),
+               run(df, args.out, 'jepa_recurrent_revin', args.epochs, rollout='recurrent', jepa_weight=1.0,
+                   normalization='revin')]
     tab = pd.DataFrame(results)
     print(tab.to_string(index=False))
     tab.to_csv(os.path.join(args.out, 'smoke_jepa_results.csv'), index=False)
