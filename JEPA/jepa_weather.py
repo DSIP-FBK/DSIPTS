@@ -92,6 +92,7 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
 
 ##run 1 (jepa-weather): the four best variants of jepa_smoke3. Run 2 (jepa-weather2): the no-pretraining model
 ##overfits after 1-6 epochs -> smaller network + more dropout, or lower learning rate
+##NB the pre_ft variants need commit 43e6c132: two-phase training was removed from JEPA.py on 2026-12-02 (never helped)
 VARIANTS = {}
 for _r in ['causal', 'recurrent']:
     VARIANTS[f'{_r}_nojepa'] = dict(rollout=_r, jepa_weight=0.0)

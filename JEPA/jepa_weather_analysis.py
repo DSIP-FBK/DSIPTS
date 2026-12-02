@@ -1,6 +1,8 @@
 """Local analysis of the jepa_weather run (reads CSVs only, laptop-safe).
 
-    python jepa_weather_analysis.py RESULTS_DIR OUT.json
+    python jepa_weather_analysis.py RESULTS_DIR[,RESULTS_DIR2...] OUT.json
+
+The paper references with the hour of day (config_paper_persistence_weather_hour) are added when their csv exist.
 
 MASE per lag (naive = last observed value, same rows for every model: inner join on prediction_time, lag) for the
 JEPA variants (mean over seeds), the paper's weather references (iTransformer l1, Simple l1, Chronos-2) and JEPA after
@@ -19,6 +21,8 @@ PAPER = '/home/agobbi/Projects/ExpTS/paper_persistence_v3_weather/csv'
 DATA = '/home/agobbi/Projects/ExpTS/data/all_six_datasets/weather/weather.csv'
 REFS = {'iTransformer l1': 'itransformer_weather_1_loss_type=l1seed=', 'Simple l1': 'simple_weather_1_loss_type=l1seed=',
         'Chronos-2': 'chronos2_weather_1'}
+PAPER_HOUR = '/home/agobbi/Projects/ExpTS/paper_persistence_v3_weather_hour/csv'
+REFS_HOUR = {'iTransformer l1 + hour': 'itransformer_weather_1_loss_type=l1seed=', 'Simple l1 + hour': 'simple_weather_1_loss_type=l1seed='}
 KEY = ['prediction_time', 'lag']
 
 
@@ -37,12 +41,15 @@ def read_runs(rdir, s):
     return out
 
 
-def read_paper(s):
-    p = pd.read_csv(os.path.join(PAPER, f'weather_{s}_tot_predictions.csv'),
+def read_paper(s, path=PAPER, refs=REFS):
+    fn = os.path.join(path, f'weather_{s}_tot_predictions.csv')
+    if not os.path.exists(fn):
+        return {}
+    p = pd.read_csv(fn,
                     usecols=['lag', 'y', 'y_pred', 'y_q0.5', 'prediction_time', 'model'], parse_dates=['prediction_time'])
     p['y_pred'] = p['y_pred'].fillna(p['y_q0.5'])   ##probabilistic models (Chronos-2): median as point forecast
     out = {}
-    for name, pref in REFS.items():
+    for name, pref in refs.items():
         sub = p[p['model'].str.startswith(pref)]
         for m, g in sub.groupby('model'):
             out[f'{name}|{m}'] = g.groupby(KEY, as_index=False)[['y', 'y_pred']].mean()
@@ -62,8 +69,13 @@ def shrink(val, test, last):
 
 def main(rdir, out_json):
     last = last_obs()
-    runs_t, runs_v = read_runs(rdir, 'test'), read_runs(rdir, 'validation')
+    runs_t, runs_v = {}, {}
+    for r in rdir.split(','):
+        runs_t.update(read_runs(r, 'test'))
+        runs_v.update(read_runs(r, 'validation'))
     paper_t, paper_v = read_paper('test'), read_paper('validation')
+    paper_t.update(read_paper('test', PAPER_HOUR, REFS_HOUR))
+    paper_v.update(read_paper('validation', PAPER_HOUR, REFS_HOUR))
     models = dict(runs_t)
     betas = {}
     for r in runs_t:
@@ -82,7 +94,8 @@ def main(rdir, out_json):
         x = common.merge(d, on=KEY)
         e, n = (x['y']-x['y_pred']).abs(), (x['y']-x['y_last']).abs()
         g = pd.DataFrame({'lag': x['lag'], 'e': e, 'n': n}).groupby('lag').mean()
-        base, shr = name.split('+')[0], name.endswith('+shrink')
+        shr = name.endswith('+shrink')
+        base = name[:-len('+shrink')] if shr else name
         family = base.split('|')[0] if '|' in base else base.rsplit('_s', 1)[0]
         rows.append(dict(model=family+(' + shrink' if shr else ''), run=name, mase=float(e.mean()/n.mean()),
                          **{f'b{a}_{b}': float(g['e'].loc[a:b].mean()/g['n'].loc[a:b].mean()) for a, b in [(1, 20), (21, 40), (41, 60)]},
@@ -98,10 +111,13 @@ def main(rdir, out_json):
     print('mean JEPA validation beta, lags 1/20/40/60:', beta.reindex([1, 20, 40, 60]).round(3).tolist())
 
     ##prediction plots: seed 0 of each JEPA variant + iTransformer l1 seed 1, some test origins
-    plot_models = {r.rsplit('_s', 1)[0]: runs_t[r] for r in runs_t if r.endswith('_s0')}
-    it = [k for k in paper_t if k.startswith('iTransformer l1|') and k.endswith('seed=1')]
-    if it:
-        plot_models['iTransformer l1'] = paper_t[it[0]]
+    ##prediction plots: few models only (seed 0 / seed 1), else the lines are unreadable
+    PLOT_JEPA = ['causal_lowlr', 'causal_nojepa']
+    plot_models = {r.rsplit('_s', 1)[0]: runs_t[r] for r in runs_t if r.endswith('_s0') and r.rsplit('_s', 1)[0] in PLOT_JEPA}
+    for ref in ['iTransformer l1 + hour', 'Simple l1 + hour', 'iTransformer l1']:
+        it = [k for k in paper_t if k.startswith(ref+'|') and k.endswith('seed=1')]
+        if it and len(plot_models) < 4:
+            plot_models[ref] = paper_t[it[0]]
     full = pd.read_csv(DATA, usecols=['date', 'OT']).rename(columns={'date': 'time', 'OT': 'y'})
     full['time'] = pd.to_datetime(full['time'])
     origins = np.sort(common['prediction_time'].unique())

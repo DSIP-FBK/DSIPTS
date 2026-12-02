@@ -30,9 +30,6 @@ model_configs:
   jepa_weight: 1.0         # 0 = same network trained on y only (ablation)
   var_weight: 0.0          # VICReg-style variance hinge on the predicted states
   ema_decay: 0.996
-  pretrain_steps: 0        # >0: first N optimizer steps latent loss only (self-supervised), then fine-tune on y
-                           #     (EarlyStopping patience must exceed the pretraining epochs: val loss on y is flat meanwhile)
-  finetune_freeze: none    # after pretraining: none (full fine-tune) | encoder | encoder_predictor (probe = decoder only)
   normalization: last      # last (anchor on the last observed value, level kept) | none | revin
   future_num_in_past: null # dataset dependent, filled by train.py
   future_cat_in_past: null # dataset dependent, filled by train.py

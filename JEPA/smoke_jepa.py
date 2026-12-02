@@ -99,6 +99,7 @@ def run(df, out, name, epochs, seed=0, patience=5, **model_kw):
 ##variant name -> model kwargs. Grid 1 (jepa_smoke2): normalization x {causal, recurrent, no JEPA}.
 ##Grid 2 (jepa_smoke3, normalization='last'): joint training vs pretraining (latent loss only) + fine-tuning on y
 ##as in the JEPA papers, with full fine-tune / frozen encoder / probe (frozen encoder and predictor)
+##NB the pretraining variants (pre_*) need commit 43e6c132: two-phase training was removed from JEPA.py on 2026-12-02
 PRETRAIN_STEPS = 3000   ##~10 epochs with the default data (12 series x 3000 steps, batch 64)
 VARIANTS = {}
 for _norm in ['last', 'none', 'revin']:
