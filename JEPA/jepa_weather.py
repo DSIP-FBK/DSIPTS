@@ -52,7 +52,7 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
               patch_len=12, d_model=64, n_head=4, d_ff=128, n_layer_encoder=2, n_layer_predictor=2,
               dropout_rate=0.1, n_context_tokens=4, normalization='last')
     mc.update(model_kw)
-    optim_config = dict(lr=5e-4, weight_decay=1e-4)   ##as the paper's weather config
+    optim_config = dict(lr=mc.pop('lr', 5e-4), weight_decay=1e-4)   ##lr as the paper's weather config unless the variant sets it
     torch.manual_seed(seed)
     ts.set_model(JEPA(**mc, optim_config=optim_config, scheduler_config=None, verbose=False),
                  config=dict(model_configs=mc, optim_config=optim_config, scheduler_config=None))
@@ -90,11 +90,14 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
                 mase_by_lag=[float(x) for x in mase_lag.values], n_rows=len(res))
 
 
-##the four best variants of jepa_smoke3
+##run 1 (jepa-weather): the four best variants of jepa_smoke3. Run 2 (jepa-weather2): the no-pretraining model
+##overfits after 1-6 epochs -> smaller network + more dropout, or lower learning rate
 VARIANTS = {}
 for _r in ['causal', 'recurrent']:
     VARIANTS[f'{_r}_nojepa'] = dict(rollout=_r, jepa_weight=0.0)
     VARIANTS[f'{_r}_pre_ft'] = dict(rollout=_r, jepa_weight=0.0, pretrain=True, finetune_freeze='none')
+    VARIANTS[f'{_r}_small'] = dict(rollout=_r, jepa_weight=0.0, d_model=32, d_ff=64, dropout_rate=0.3)
+    VARIANTS[f'{_r}_lowlr'] = dict(rollout=_r, jepa_weight=0.0, lr=1e-4)
 
 
 if __name__ == '__main__':
