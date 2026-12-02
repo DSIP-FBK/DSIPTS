@@ -52,7 +52,7 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
               patch_len=12, d_model=64, n_head=4, d_ff=128, n_layer_encoder=2, n_layer_predictor=2,
               dropout_rate=0.1, n_context_tokens=4, normalization='last')
     mc.update(model_kw)
-    optim_config = dict(lr=mc.pop('lr', 5e-4), weight_decay=1e-4)   ##lr as the paper's weather config unless the variant sets it
+    optim_config = dict(lr=mc.pop('lr', 5e-4), weight_decay=mc.pop('wd', 1e-4))   ##as the paper's weather config unless the variant sets them
     torch.manual_seed(seed)
     ts.set_model(JEPA(**mc, optim_config=optim_config, scheduler_config=None, verbose=False),
                  config=dict(model_configs=mc, optim_config=optim_config, scheduler_config=None))
@@ -99,6 +99,13 @@ for _r in ['causal', 'recurrent']:
     VARIANTS[f'{_r}_pre_ft'] = dict(rollout=_r, jepa_weight=0.0, pretrain=True, finetune_freeze='none')
     VARIANTS[f'{_r}_small'] = dict(rollout=_r, jepa_weight=0.0, d_model=32, d_ff=64, dropout_rate=0.3)
     VARIANTS[f'{_r}_lowlr'] = dict(rollout=_r, jepa_weight=0.0, lr=1e-4)
+##run 3 (jepa-weather3): around the best one (causal, lr 1e-4)
+_base = dict(rollout='causal', jepa_weight=0.0, lr=1e-4)
+VARIANTS['causal_lowlr_wd'] = dict(_base, wd=1e-2)
+VARIANTS['causal_lowlr_big'] = dict(_base, d_model=128, d_ff=256)
+VARIANTS['causal_lowlr_drop'] = dict(_base, dropout_rate=0.3)
+VARIANTS['causal_lowlr_p6'] = dict(_base, patch_len=6)
+VARIANTS['causal_vlowlr'] = dict(_base, lr=3e-5)
 
 
 if __name__ == '__main__':
