@@ -149,7 +149,8 @@ def main(rdir, out_json):
     epochs = []   ##validation loss per epoch of every JEPA run (loss.csv written by jepa_weather.py)
     for r in rdir.split(','):
         for fn in sorted(glob.glob(os.path.join(r, '*_s[0-9]/loss.csv'))):
-            v = pd.read_csv(fn)['val_loss']
+            d = pd.read_csv(fn)
+            v = d['val_select'] if 'val_select' in d and d['val_select'].notna().any() else d['val_loss']   ##EMA runs: val loss of the averaged weights
             epochs.append(dict(run=os.path.basename(os.path.dirname(fn)), best_ep=int(v.idxmin()), epochs=len(v),
                                val=v.round(4).tolist()))
     json.dump(dict(table=agg.reset_index().round(4).to_dict('records'), by_lag=by_lag,
