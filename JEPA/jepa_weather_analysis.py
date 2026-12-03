@@ -146,8 +146,14 @@ def main(rdir, out_json):
             sel['_time'] = s['t'].astype(str).tolist()
             sel['_y'] = s['y'].round(2).tolist()
         week[str(lag)] = sel
+    epochs = []   ##validation loss per epoch of every JEPA run (loss.csv written by jepa_weather.py)
+    for r in rdir.split(','):
+        for fn in sorted(glob.glob(os.path.join(r, '*_s[0-9]/loss.csv'))):
+            v = pd.read_csv(fn)['val_loss']
+            epochs.append(dict(run=os.path.basename(os.path.dirname(fn)), best_ep=int(v.idxmin()), epochs=len(v),
+                               val=v.round(4).tolist()))
     json.dump(dict(table=agg.reset_index().round(4).to_dict('records'), by_lag=by_lag,
-                   beta=beta.round(3).tolist(), windows=windows, week=week,
+                   beta=beta.round(3).tolist(), windows=windows, week=week, epochs=epochs,
                    runs=tab.drop(columns='by_lag').round(4).to_dict('records')), open(out_json, 'w'))
 
 
