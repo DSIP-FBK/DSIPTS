@@ -33,6 +33,10 @@ model_configs:
   pretrain_steps: 0        # >0: first N optimizer steps latent loss only (self-supervised), then fine-tune on y
                            #     (EarlyStopping patience must exceed the pretraining epochs: val loss on y is flat meanwhile)
   finetune_freeze: none    # after pretraining: none (full fine-tune) | encoder | encoder_predictor (probe = decoder only)
+  pretrain_task: forecast  # pretraining task: forecast (latent forecast of the future patches) | masked (I-JEPA: hide
+                           #     mask_ratio of the past patches + the future, predict them from the visible ones) | both
+  mask_ratio: 0.4
+  ema_decay_end: null      # e.g. 1.0: EMA momentum ema_decay -> ema_decay_end over the pretraining (I-JEPA schedule)
   normalization: last      # last (anchor on the last observed value, level kept) | none | revin
   future_num_in_past: null # dataset dependent, filled by train.py
   future_cat_in_past: null # dataset dependent, filled by train.py

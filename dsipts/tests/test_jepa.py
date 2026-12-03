@@ -213,3 +213,76 @@ def test_pretrain_checkpoint_state():
     m2 = make_model(pretrain_steps=5)
     m2.load_state_dict(m.state_dict())
     assert int(m2.jepa_step) == 3
+
+
+##---------------------------------------------------------------- masked pretraining (pretrain_task masked / both)
+def test_default_has_no_mask_modules():
+    """pretrain_task='forecast' (default) keeps the v1.10 state dict: old checkpoints still load"""
+    m = make_model()
+    assert not any(k.startswith('mask_') for k in m.state_dict())
+
+
+def test_encoder_keep_ignores_hidden_patches():
+    """the context encoder of the masked task sees only the kept patches"""
+    m = make_model(pretrain_task='masked', pretrain_steps=2).eval()
+    b = make_batch()
+    keep = torch.tensor([[0, 2, 3, 4]]*B)
+    f = m._prepare(b)
+    s1 = m.encoder(f['obs_past'], f['kcat_past'], f['pcat_past'], keep=keep)
+    b2 = dict(b); xp = b['x_num_past'].clone(); xp[:, P:2*P] += 10.0; b2['x_num_past'] = xp   # patch 1 is hidden
+    cp = b['x_cat_past'].clone(); cp[:, P:2*P] = (cp[:, P:2*P]+1) % 3; b2['x_cat_past'] = cp
+    f2 = m._prepare(b2)
+    assert torch.equal(s1, m.encoder(f2['obs_past'], f2['kcat_past'], f2['pcat_past'], keep=keep))
+    xp3 = b['x_num_past'].clone(); xp3[:, 2*P:3*P] += 10.0; b3 = dict(b); b3['x_num_past'] = xp3   # patch 2 is kept
+    f3 = m._prepare(b3)
+    assert not torch.equal(s1, m.encoder(f3['obs_past'], f3['kcat_past'], f3['pcat_past'], keep=keep))
+
+
+@pytest.mark.parametrize('task', ['masked', 'both'])
+def test_masked_pretrain_grads(task):
+    m = make_model(pretrain_task=task, pretrain_steps=2, mask_ratio=0.4).train()
+    b = make_batch()
+    torch.manual_seed(3); loss, _ = m._compute_step_loss(b); loss.backward()
+    assert not any(_grads(m.decoder.parameters())), 'decoder trained during pretraining'
+    assert any(_grads(m.encoder.parameters())) and any(_grads(m.mask_predictor.parameters()))
+    assert any(_grads(m.act_proj.parameters())), 'actions not used by the mask queries'
+    assert any(_grads(m.predictor.parameters())) == (task == 'both')
+    b2 = dict(b); b2['y'] = b['y']*0.0                       # y enters through the EMA targets of the hidden patches
+    m.zero_grad(); torch.manual_seed(3); l2, _ = m._compute_step_loss(b2)
+    assert not torch.allclose(loss, l2)
+
+
+def test_masked_then_finetune():
+    """after the pretraining the mask predictor is no longer trained, the downstream path is"""
+    m = make_model(pretrain_task='masked', pretrain_steps=1, finetune_freeze='encoder', jepa_weight=0.0).train()
+    b = make_batch()
+    m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward(); m.on_train_batch_end(None, b, 0)
+    m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward()
+    assert not any(_grads(m.mask_predictor.parameters()))
+    assert not any(_grads(m.encoder.parameters()))
+    assert any(_grads(m.decoder.parameters())) and any(_grads(m.predictor.parameters()))
+
+
+def test_forward_ignores_y_masked_model():
+    m = make_model(pretrain_task='both', pretrain_steps=2).eval()
+    b = make_batch()
+    out1 = m(b)
+    b2 = dict(b); del b2['y']
+    assert torch.equal(out1, m(b2))
+
+
+def test_ema_schedule():
+    """ema_decay_end: momentum ema_decay -> ema_decay_end over the pretraining (1.0 = the target stops moving)"""
+    m = make_model(pretrain_task='masked', pretrain_steps=2, ema_decay=0.5, ema_decay_end=1.0).train()
+    b = make_batch()
+    moved = []
+    for i in range(2):
+        t0 = [p.clone() for p in m.target_encoder.parameters()]
+        m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward()
+        with torch.no_grad():
+            for p in m.encoder.parameters():
+                if p.grad is not None:
+                    p -= 0.1*p.grad
+        m.on_train_batch_end(None, b, i)
+        moved.append(any(not torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters())))
+    assert moved == [True, False]

@@ -9,6 +9,10 @@
 ## pretrained encoder frozen, action-conditioned predictor trained on top): with pretrain_steps>0 the first
 ## pretrain_steps optimizer steps use the latent loss ONLY (the y loss never shapes the representation), then the model
 ## is fine-tuned on y (jepa_weight keeps a latent term), optionally freezing the encoder (and the predictor = probe).
+## pretrain_task='masked' replaces the latent forecast with I-JEPA masked prediction over the whole window: a random
+## mask_ratio of the past patches plus all the future patches are hidden, the encoder sees only the visible past
+## patches, a separate bidirectional mask predictor (mask token + position + the patch's known covariates) predicts
+## the EMA states of the hidden ones. 'both' = masked + latent forecast. The mask predictor is used only in pretraining.
 ##
 ## Data leakage guarantees (tested in tests/test_jepa.py):
 ##   - forward() (used by validation and inference) never reads batch['y']: the future observations only enter the
@@ -50,6 +54,11 @@ def _patchify(x:torch.Tensor, P:int)->torch.Tensor:
     return x.reshape(B, T//P, P*Fd)
 
 
+def _gather(x:torch.Tensor, idx:torch.Tensor)->torch.Tensor:
+    """(B, N, D), (B, K) -> (B, K, D)"""
+    return torch.gather(x, 1, idx.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+
+
 class _Transformer(nn.Module):
     def __init__(self, d_model:int, n_head:int, d_ff:int, n_layer:int, dropout:float):
         super().__init__()
@@ -78,7 +87,9 @@ class _StateEncoder(nn.Module):
         self.pos = nn.Parameter(torch.randn(1, n_patches, d_model)*0.02)
         self.tr = _Transformer(d_model, n_head, d_ff, n_layer, dropout)
 
-    def forward(self, num:torch.Tensor, kcat:Union[torch.Tensor,None], pcat:Union[torch.Tensor,None])->torch.Tensor:
+    def forward(self, num:torch.Tensor, kcat:Union[torch.Tensor,None], pcat:Union[torch.Tensor,None],
+                keep:Union[torch.Tensor,None]=None)->torch.Tensor:
+        """keep (B x K, sorted patch indices): encode only these patches, at their own positions (I-JEPA context)"""
         feats = [num]
         if len(self.known_emb)>0:
             feats.append(sum(emb(kcat[:, :, j]) for j, emb in enumerate(self.known_emb)))
@@ -86,6 +97,8 @@ class _StateEncoder(nn.Module):
             feats.append(sum(emb(pcat[:, :, j]) for j, emb in enumerate(self.past_only_emb)))
         tok = self.proj(_patchify(torch.cat(feats, -1), self.patch_len))
         tok = tok + self.pos[:, :tok.shape[1]]
+        if keep is not None:
+            tok = _gather(tok, keep)
         return self.tr(tok, causal=True)
 
 
@@ -112,6 +125,9 @@ class JEPA(Base):
                  ema_decay:float=0.996,
                  pretrain_steps:int=0,
                  finetune_freeze:str='none',
+                 pretrain_task:str='forecast',
+                 mask_ratio:float=0.4,
+                 ema_decay_end:Union[float,None]=None,
                  normalization:str='last',
                  revin_eps:float=1e-5,
                  future_num_in_past:Union[List[int],None]=None,
@@ -149,6 +165,16 @@ class JEPA(Base):
                 epochs) must exceed the pretraining epochs.
             finetune_freeze (str): what stays frozen after pretraining: 'none' (full fine-tune), 'encoder' (train
                 predictor + decoder), 'encoder_predictor' (train only the decoder, i.e. a probe of the latent states).
+            pretrain_task (str): self-supervised task of the pretraining. 'forecast' (default) = predict the EMA
+                states of the future patches from the past (the downstream task in latent space); 'masked' = I-JEPA:
+                hide a random mask_ratio of the past patches and all the future ones, predict their EMA states from
+                the visible past patches with a separate bidirectional mask predictor (dropped after pretraining,
+                so the transfer goes through the encoder and the action embeddings); 'both' = sum of the two.
+                The latent loss is used in pretraining whatever jepa_weight is.
+            mask_ratio (float): fraction of the past patches hidden at each pretraining step (pretrain_task
+                masked / both); at least one past patch stays visible.
+            ema_decay_end (float, optional): if given (and pretrain_steps>0), the EMA momentum grows linearly from
+                ema_decay to ema_decay_end over the pretraining and stays there (I-JEPA uses 0.996 -> 1.0).
             normalization (str): how the targets enter and leave the network, always with PAST-only statistics.
                 'last' (default) = inputs as they come (the current level is kept), output anchored on the last
                 observed value: y_hat = y_last + D(z), so the untrained model is persistence;
@@ -176,6 +202,13 @@ class JEPA(Base):
         assert finetune_freeze in ('none','encoder','encoder_predictor'), f'finetune_freeze must be none, encoder or encoder_predictor, got {finetune_freeze}'
         self.pretrain_steps = int(pretrain_steps)
         self.finetune_freeze = finetune_freeze
+        assert pretrain_task in ('forecast','masked','both'), f'pretrain_task must be forecast, masked or both, got {pretrain_task}'
+        assert 0.0<=mask_ratio<1.0, f'mask_ratio must be in [0, 1), got {mask_ratio}'
+        self.pretrain_task = pretrain_task
+        self.mask_ratio = mask_ratio
+        self.ema_decay_end = ema_decay_end
+        if pretrain_task!='forecast' and self.pretrain_steps<=0:
+            beauty_string(f'JEPA: pretrain_task={pretrain_task} has no effect without pretrain_steps>0','info',True)
         if finetune_freeze!='none' and self.pretrain_steps<=0:
             beauty_string(f'JEPA: finetune_freeze={finetune_freeze} without pretraining freezes randomly initialised modules','info',True)
         ##optimizer steps done (drives the pretraining -> fine-tuning switch, saved in the checkpoint)
@@ -233,6 +266,13 @@ class JEPA(Base):
             self.step = nn.Sequential(nn.Linear(2*d_model, d_ff), nn.GELU(), nn.Dropout(dropout_rate),
                                       nn.Linear(d_ff, d_model))
             self.step_norm = nn.LayerNorm(d_model)
+
+        if pretrain_task!='forecast':
+            ##masked pretraining only: bidirectional predictor over [visible context states, hidden-patch queries]
+            self.mask_token = nn.Parameter(torch.randn(1, 1, d_model)*0.02)
+            self.mask_pos = nn.Parameter(torch.randn(1, self.n_p+self.n_f, d_model)*0.02)
+            self.mask_ctx_proj = nn.Linear(d_model, d_model)
+            self.mask_predictor = _Transformer(d_model, n_head, d_ff, n_layer_predictor, dropout_rate)
 
         self.decoder = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Dropout(dropout_rate),
                                      nn.Linear(d_ff, P*Ct*self.mul))
@@ -325,8 +365,17 @@ class JEPA(Base):
             act = F.pad(act, (0, 0, 0, self.pad_fut))
             if kcat_fut is not None:
                 kcat_fut = torch.cat([kcat_fut, torch.tensor([c+1 for c in self.known_cards], device=dev).view(1, 1, -1).expand(B, self.pad_fut, -1)], 1)
+        act_past = None
+        if self.pretrain_task!='forecast':
+            ##known covariates of the PAST patches, same layout as the future actions (queries of the mask predictor)
+            knv = F.pad(torch.cat([kn_past, ones_p], -1), (0, 0, self.pad_past, 0))
+            ap = [knv[:, :, :Cf]]
+            if Kf>0:
+                ap.append(sum(emb(kcat_past[:, :, j]) for j, emb in enumerate(self.act_emb)))
+            ap.append(knv[:, :, Cf:])
+            act_past = _patchify(torch.cat(ap, -1), P)
         return dict(B=B, loc=loc, scale=scale, out_loc=out_loc, out_scale=out_scale, obs_past=obs_past, kcat_past=kcat_past, pcat_past=pcat_past,
-                    kcat_fut=kcat_fut, xf=xf, act=_patchify(act, P))
+                    kcat_fut=kcat_fut, xf=xf, act=_patchify(act, P), act_past=act_past)
 
     def _predict_latents(self, f:dict)->torch.Tensor:
         s = self.encoder(f['obs_past'], f['kcat_past'], f['pcat_past'])          # B x n_p x d
@@ -349,9 +398,13 @@ class JEPA(Base):
                                       scale=f['out_scale'].unsqueeze(-1) if f['out_scale'] is not None else None)
         return res
 
-    @torch.no_grad()
     def _target_latents(self, batch:dict, f:dict)->torch.Tensor:
         """EMA-encoder states of the future patches computed on the TRUE future observations. Training only."""
+        return self._target_states(batch, f)[:, self.n_p:]
+
+    @torch.no_grad()
+    def _target_states(self, batch:dict, f:dict)->torch.Tensor:
+        """EMA-encoder states of ALL the patches (past + true future), layer-normalised. Training only."""
         B, H = f['B'], self.future_steps
         Cf = self.future_channels
         y = batch['y'].to(self.device).float()
@@ -367,8 +420,24 @@ class JEPA(Base):
         if f['pcat_past'] is not None:
             na = torch.tensor([c+1 for c in self.po_cards], device=self.device).view(1, 1, -1)
             pcat = torch.cat([f['pcat_past'], na.expand(B, self.n_f*self.patch_len, -1)], 1)
-        s = self.target_encoder(obs, kcat, pcat)[:, self.n_p:]
-        return F.layer_norm(s, (self.d_model,))
+        return F.layer_norm(self.target_encoder(obs, kcat, pcat), (self.d_model,))
+
+    def _masked_loss(self, batch:dict, f:dict)->torch.Tensor:
+        """I-JEPA masked prediction: hide mask_ratio of the past patches + all the future patches, predict their EMA
+        states from the visible past patches. Training only (reads batch['y'] through the targets)."""
+        B, n_p, N = f['B'], self.n_p, self.n_p+self.n_f
+        dev = self.device
+        n_hide = min(n_p-1, max(1, round(self.mask_ratio*n_p))) if self.mask_ratio>0 else 0
+        perm = torch.rand(B, n_p, device=dev).argsort(1)
+        vis = perm[:, n_hide:].sort(1).values
+        hide = torch.cat([perm[:, :n_hide].sort(1).values, torch.arange(n_p, N, device=dev).expand(B, -1)], 1)
+        ctx = self.encoder(f['obs_past'], f['kcat_past'], f['pcat_past'], keep=vis)        # B x K x d
+        pos = self.mask_pos.expand(B, -1, -1)
+        acts = self.act_proj(torch.cat([f['act_past'], f['act']], 1))                       # B x N x d
+        q = self.mask_token + _gather(pos, hide) + _gather(acts, hide)
+        x = self.mask_ctx_proj(ctx) + _gather(pos, vis)
+        z = self.mask_predictor(torch.cat([x, q], 1), causal=False)[:, vis.shape[1]:]
+        return F.smooth_l1_loss(z, _gather(self._target_states(batch, f), hide))
 
     ##------------------------------------------------------------------------------------------------------------
     def forward(self, batch:dict)->torch.Tensor:
@@ -405,7 +474,10 @@ class JEPA(Base):
         pre = self._in_pretrain()
         if (not pre) and self.finetune_freeze!='none' and not self._freeze_applied:
             self._apply_freeze()
-        lat_w = 1.0 if pre else (self.jepa_weight if self._latent_trainable() else 0.0)
+        if pre:
+            lat_w = 1.0 if self.pretrain_task!='masked' else 0.0
+        else:
+            lat_w = self.jepa_weight if self._latent_trainable() else 0.0
         var_w = self.var_weight if self._latent_trainable() else 0.0
         if (not pre) and lat_w<=0 and var_w<=0:
             return super()._compute_step_loss(batch)
@@ -418,6 +490,10 @@ class JEPA(Base):
             lat = F.smooth_l1_loss(z_hat, self._target_latents(batch, f))
             loss = loss + lat_w*lat
             self.log('train_jepa', lat.detach(), on_step=False, on_epoch=True)
+        if pre and self.pretrain_task!='forecast':
+            msk = self._masked_loss(batch, f)
+            loss = loss + msk
+            self.log('train_mask', msk.detach(), on_step=False, on_epoch=True)
         if var_w>0:
             std = torch.sqrt(z_hat.reshape(-1, self.d_model).var(0)+1e-4)
             loss = loss + var_w*torch.relu(1.0-std).mean()
@@ -430,6 +506,8 @@ class JEPA(Base):
             f = self._prepare(batch)
             lat = F.smooth_l1_loss(self._predict_latents(f), self._target_latents(batch, f))
             self.log('val_jepa', lat.detach(), on_step=False, on_epoch=True, sync_dist=True)
+            if self.pretrain_steps>0 and self.pretrain_task!='forecast':
+                self.log('val_mask', self._masked_loss(batch, f).detach(), on_step=False, on_epoch=True, sync_dist=True)
         return out
 
     def on_train_start(self):
@@ -451,5 +529,8 @@ class JEPA(Base):
         if not (pre or (self.jepa_weight>0 and self.finetune_freeze=='none')):
             return
         m = self.ema_decay
+        if self.ema_decay_end is not None and self.pretrain_steps>0:
+            fr = min(1.0, int(self.jepa_step)/self.pretrain_steps)
+            m = self.ema_decay+(self.ema_decay_end-self.ema_decay)*fr
         for pt, po in zip(self.target_encoder.parameters(), self.encoder.parameters()):
             pt.mul_(m).add_(po.detach(), alpha=1.0-m)
