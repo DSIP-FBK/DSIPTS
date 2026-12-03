@@ -108,6 +108,15 @@ VARIANTS['causal_lowlr_p6'] = dict(_base, patch_len=6)
 VARIANTS['causal_vlowlr'] = dict(_base, lr=3e-5)
 ##run 4 (jepa-weather4, 2026-12-03): weight EMA (train_model weight_ema 0.999 / 0.9998) and JEPA linear_skip. EMA neutral
 ##(0.834 vs 0.835), skip much worse (1.137): both removed from dsipts. To reproduce, check out commit 44364ab8.
+##run 5 (jepa-weather5): LeJEPA SIGReg instead of the EMA target (latent_target='sigreg'), as an auxiliary loss
+##trained jointly with y and as pretraining, each next to its EMA control; Phys-JEPA style physical anchor (the first
+##d_model/4 latent dims decode the observations of their patch linearly) at two weights
+VARIANTS['causal_lowlr_ema_joint'] = dict(_base, jepa_weight=0.1)
+VARIANTS['causal_lowlr_sigreg_joint'] = dict(_base, jepa_weight=0.1, latent_target='sigreg', sigreg_weight=0.05)
+VARIANTS['causal_lowlr_pre_ft'] = dict(_base, pretrain=True, finetune_freeze='none')
+VARIANTS['causal_lowlr_sigreg_pre_ft'] = dict(_base, pretrain=True, finetune_freeze='none', latent_target='sigreg', sigreg_weight=0.05)
+VARIANTS['causal_lowlr_anchor'] = dict(_base, anchor_weight=0.1)
+VARIANTS['causal_lowlr_anchor1'] = dict(_base, anchor_weight=1.0)
 
 
 if __name__ == '__main__':

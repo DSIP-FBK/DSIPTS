@@ -286,3 +286,72 @@ def test_ema_schedule():
         m.on_train_batch_end(None, b, i)
         moved.append(any(not torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters())))
     assert moved == [True, False]
+
+
+##---------------------------------------------------------------- SIGReg targets (LeJEPA) and physical anchor (Phys-JEPA)
+def test_sigreg_statistic():
+    """SIGReg is small for an isotropic Gaussian, large for collapsed or anisotropic embeddings"""
+    from dsipts.models.JEPA import _sigreg
+    torch.manual_seed(0)
+    g = _sigreg(torch.randn(2000, 32), 64)
+    assert g < 0.01
+    assert _sigreg(torch.zeros(2000, 32)+0.5, 64) > 10*g
+    assert _sigreg(torch.randn(2000, 32)*torch.linspace(0.05, 3, 32), 64) > 10*g
+
+
+@pytest.mark.parametrize('pre', [0, 2])
+def test_sigreg_grads_no_ema(pre):
+    """sigreg: gradient through both sides of the latent loss, the EMA copy never moves"""
+    m = make_model(latent_target='sigreg', sigreg_weight=0.1, jepa_weight=0.5, pretrain_steps=pre).train()
+    b = make_batch()
+    t0 = [p.clone() for p in m.target_encoder.parameters()]
+    loss, _ = m._compute_step_loss(b); loss.backward()
+    assert any(_grads(m.encoder.parameters())) and any(_grads(m._predictor_params()))
+    assert all(p.grad is None for p in m.target_encoder.parameters())
+    with torch.no_grad():
+        for p in m.encoder.parameters():
+            p.add_(0.01)
+    m.on_train_batch_end(None, b, 0)
+    assert all(torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters()))
+    ##the target side carries gradient: with the predictor frozen out of the loss the encoder still learns
+    T = m._target_states(b, m._prepare(b))
+    assert T.requires_grad
+
+
+def test_sigreg_masked_pretrain():
+    m = make_model(latent_target='sigreg', pretrain_task='both', pretrain_steps=2).train()
+    loss, _ = m._compute_step_loss(make_batch()); loss.backward()
+    assert torch.isfinite(loss) and any(_grads(m.mask_predictor.parameters()))
+    assert not any(_grads(m.decoder.parameters()))
+
+
+def test_default_has_no_anchor():
+    assert not any(k.startswith('anchor_') for k in make_model().state_dict())
+
+
+@pytest.mark.parametrize('rollout', ['causal', 'recurrent'])
+def test_anchor_loss(rollout):
+    """the anchor trains encoder, predictor and head with jepa_weight 0; only the first anchor_dims are read; masks"""
+    m = make_model(rollout, jepa_weight=0.0, anchor_weight=1.0, anchor_dims=8).train()
+    b = make_batch()
+    loss, _ = m._compute_step_loss(b); loss.backward()
+    assert any(_grads(m.anchor_head.parameters())) and any(_grads(m.encoder.parameters()))
+    assert m.anchor_head.weight.shape[1] == 8
+    f = m._prepare(b)
+    s, z = m._predict_latents(f, with_past=True)
+    a1 = m._anchor_loss(b, f, s, z)
+    s2, z2 = s.clone(), z.clone(); s2[..., 8:] += 5.0; z2[..., 8:] += 5.0
+    assert torch.allclose(a1, m._anchor_loss(b, f, s2, z2)), 'anchor reads beyond anchor_dims'
+    assert not torch.allclose(a1, m._anchor_loss(dict(b, y=b['y']+3.0), f, s, z)), 'future y not in the anchor'
+    ##the padded future steps (H=20, n_f*P=24) and the absent future past-only covariates are masked out
+    m.eval()
+    assert torch.equal(m(b), m(dict(b, y=b['y']*0)))
+
+
+def test_anchor_off_when_probe():
+    """encoder_predictor frozen: no latent term, plain y loss (anchor has nothing to train)"""
+    m = make_model(pretrain_steps=1, finetune_freeze='encoder_predictor', anchor_weight=1.0, jepa_weight=0.0).train()
+    b = make_batch()
+    m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward(); m.on_train_batch_end(None, b, 0)
+    m.zero_grad(); loss, y_hat = m._compute_step_loss(b)
+    assert torch.allclose(loss, m.compute_loss(b, y_hat))
