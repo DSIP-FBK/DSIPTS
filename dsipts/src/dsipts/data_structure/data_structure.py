@@ -940,6 +940,7 @@ class TimeSeries():
                     seed:int=42,
                     skip_compile:bool=True,
                     continual:Union[None,dict]=None,
+                    weight_ema:Union[None,float]=None,
                     )-> float:
         """Train the model
 
@@ -963,6 +964,9 @@ class TimeSeries():
                 #  max_epochs: 10 ## if streaming online learning otherwise  betwween 5 and 20
                 #  lr: 0.00001 #smaller?
                 
+            weight_ema (None or float): if given (e.g. 0.999), keep an exponential moving average of the model
+                weights (decay per optimizer step, Lightning WeightAveraging): validation, checkpoint selection and the
+                saved best model use the AVERAGED weights. Needs lightning>=2.5; ignored with the old pytorch-lightning.
             IF you do so you also need to tell to the model to use the reservoir adding a the dict
             #continual_learning: 
             #   alpha: 0.5
@@ -1064,6 +1068,15 @@ class TimeSeries():
                                      filename='checkpoint')
         
         es = EarlyStopping(monitor=monitor,patience=patience)
+        ema_callbacks = []
+        if weight_ema is not None:
+            if OLD_PL or not hasattr(pl.callbacks,'WeightAveraging'):
+                beauty_string('weight_ema needs lightning>=2.5 (WeightAveraging): ignored','info',True)
+            else:
+                from torch.optim.swa_utils import get_ema_avg_fn
+                ##use_buffers=False: only the parameters are averaged (integer buffers such as step counters are kept)
+                ema_callbacks.append(pl.callbacks.WeightAveraging(avg_fn=get_ema_avg_fn(float(weight_ema)), use_buffers=False))
+                beauty_string(f'EMA of the weights, decay {weight_ema} per step: validation and checkpoints use the average','info',self.verbose)
         
         #logger = CSVLogger("logs", name=dirpath)
         beauty_string('Init aim','section',self.verbose)
@@ -1143,7 +1156,7 @@ class TimeSeries():
             trainer = pl.Trainer(default_root_dir=dirpath,
                                 logger = aim_logger,
                                 max_epochs=max_epochs,
-                                callbacks=[checkpoint_callback,mc,es],
+                                callbacks=[checkpoint_callback,mc,es]+ema_callbacks,
                                 strategy='auto',
                                 devices=devices,
                                 log_every_n_steps=5,
