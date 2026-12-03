@@ -128,7 +128,6 @@ class JEPA(Base):
                  pretrain_task:str='forecast',
                  mask_ratio:float=0.4,
                  ema_decay_end:Union[float,None]=None,
-                 linear_skip:bool=False,
                  normalization:str='last',
                  revin_eps:float=1e-5,
                  future_num_in_past:Union[List[int],None]=None,
@@ -176,12 +175,6 @@ class JEPA(Base):
                 masked / both); at least one past patch stays visible.
             ema_decay_end (float, optional): if given (and pretrain_steps>0), the EMA momentum grows linearly from
                 ema_decay to ema_decay_end over the pretraining and stays there (I-JEPA uses 0.996 -> 1.0).
-            linear_skip (bool): add a linear map from the past window of each target (channel-wise, shared across
-                targets, NLinear-style) straight to the forecast, next to the patch/latent path: the patching
-                compresses the fine detail of the last steps, the skip gives it back (cf. TimeCapsule's residual
-                information compensation). Zero-initialised, so with normalization='last' the untrained model is
-                still persistence. Its input is the past target relative to the last value ('last') or normalised
-                as the encoder inputs ('revin' / 'none').
             normalization (str): how the targets enter and leave the network, always with PAST-only statistics.
                 'last' (default) = inputs as they come (the current level is kept), output anchored on the last
                 observed value: y_hat = y_last + D(z), so the untrained model is persistence;
@@ -281,12 +274,6 @@ class JEPA(Base):
             self.mask_ctx_proj = nn.Linear(d_model, d_model)
             self.mask_predictor = _Transformer(d_model, n_head, d_ff, n_layer_predictor, dropout_rate)
 
-        self.linear_skip = linear_skip
-        if linear_skip:
-            self.skip = nn.Linear(self.past_steps, self.future_steps*self.mul)
-            nn.init.zeros_(self.skip.weight)
-            nn.init.zeros_(self.skip.bias)
-
         self.decoder = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Dropout(dropout_rate),
                                      nn.Linear(d_ff, P*Ct*self.mul))
         if normalization=='last':
@@ -378,11 +365,6 @@ class JEPA(Base):
             act = F.pad(act, (0, 0, 0, self.pad_fut))
             if kcat_fut is not None:
                 kcat_fut = torch.cat([kcat_fut, torch.tensor([c+1 for c in self.known_cards], device=dev).view(1, 1, -1).expand(B, self.pad_fut, -1)], 1)
-        skip = None
-        if self.linear_skip:
-            ##B x L x Ct -> B x H x Ct x mul, in the same space as the decoder output (before rescale / anchoring)
-            sk_in = y_past-y_past[:, -1:] if self.normalization=='last' else (y_past-loc)/scale
-            skip = self.skip(sk_in.permute(0, 2, 1)).reshape(B, self.out_channels, self.future_steps, self.mul).permute(0, 2, 1, 3)
         act_past = None
         if self.pretrain_task!='forecast':
             ##known covariates of the PAST patches, same layout as the future actions (queries of the mask predictor)
@@ -393,7 +375,7 @@ class JEPA(Base):
             ap.append(knv[:, :, Cf:])
             act_past = _patchify(torch.cat(ap, -1), P)
         return dict(B=B, loc=loc, scale=scale, out_loc=out_loc, out_scale=out_scale, obs_past=obs_past, kcat_past=kcat_past, pcat_past=pcat_past,
-                    kcat_fut=kcat_fut, xf=xf, act=_patchify(act, P), act_past=act_past, skip=skip)
+                    kcat_fut=kcat_fut, xf=xf, act=_patchify(act, P), act_past=act_past)
 
     def _predict_latents(self, f:dict)->torch.Tensor:
         s = self.encoder(f['obs_past'], f['kcat_past'], f['pcat_past'])          # B x n_p x d
@@ -411,8 +393,6 @@ class JEPA(Base):
     def _decode(self, z:torch.Tensor, f:dict)->torch.Tensor:
         B = f['B']
         res = self.decoder(z).reshape(B, self.n_f*self.patch_len, self.out_channels, self.mul)[:, :self.future_steps]
-        if f.get('skip') is not None:
-            res = res+f['skip']
         if f['out_loc'] is not None or f['out_scale'] is not None:
             res = self.rescale_output(res, loc=f['out_loc'].unsqueeze(-1) if f['out_loc'] is not None else None,
                                       scale=f['out_scale'].unsqueeze(-1) if f['out_scale'] is not None else None)

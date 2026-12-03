@@ -51,7 +51,6 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
               quantiles=[], loss_type='l1', optim='torch.optim.AdamW', emb_dim=16,
               patch_len=12, d_model=64, n_head=4, d_ff=128, n_layer_encoder=2, n_layer_predictor=2,
               dropout_rate=0.1, n_context_tokens=4, normalization='last')
-    wema = model_kw.pop('weight_ema', None)   ##EMA of the weights (train_model option, not a model parameter)
     mc.update(model_kw)
     optim_config = dict(lr=mc.pop('lr', 5e-4), weight_decay=mc.pop('wd', 1e-4))   ##as the paper's weather config unless the variant sets them
     torch.manual_seed(seed)
@@ -63,7 +62,7 @@ def run(data, columns, out, name, epochs, seed, patience, pretrain_epochs, **mod
                  starting_point=None, scaler='StandardScaler()')
     ts.dirpath = d
     ts.train_model(dirpath=d, split_params=split, batch_size=BATCH, num_workers=0, max_epochs=epochs,
-                   patience=patience, auto_lr_find=False, seed=seed, weight_ema=wema)
+                   patience=patience, auto_lr_find=False, seed=seed)
     ts.save(os.path.join(d, 'model'))
 
     last = data[['time', 'y']].rename(columns={'time': 'prediction_time', 'y': 'y_last'})
@@ -107,14 +106,8 @@ VARIANTS['causal_lowlr_big'] = dict(_base, d_model=128, d_ff=256)
 VARIANTS['causal_lowlr_drop'] = dict(_base, dropout_rate=0.3)
 VARIANTS['causal_lowlr_p6'] = dict(_base, patch_len=6)
 VARIANTS['causal_vlowlr'] = dict(_base, lr=3e-5)
-##run 4 (jepa-weather4): ideas from the TS-JEPA literature for the supervised model. EMA of the weights (CF-JEPA: the
-##EMA encoder gives smoother features that forecast better; here it averages the whole model, ~576 steps per epoch) and
-##a linear skip from the past target to the forecast (TimeCapsule's residual information compensation)
-VARIANTS['causal_lowlr_ema'] = dict(_base, weight_ema=0.999)
-VARIANTS['causal_lowlr_ema_slow'] = dict(_base, weight_ema=0.9998)
-VARIANTS['causal_ema'] = dict(rollout='causal', jepa_weight=0.0, weight_ema=0.999)
-VARIANTS['causal_lowlr_skip'] = dict(_base, linear_skip=True)
-VARIANTS['causal_lowlr_skip_ema'] = dict(_base, linear_skip=True, weight_ema=0.999)
+##run 4 (jepa-weather4, 2026-12-03): weight EMA (train_model weight_ema 0.999 / 0.9998) and JEPA linear_skip. EMA neutral
+##(0.834 vs 0.835), skip much worse (1.137): both removed from dsipts. To reproduce, check out commit 44364ab8.
 
 
 if __name__ == '__main__':

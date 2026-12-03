@@ -286,27 +286,3 @@ def test_ema_schedule():
         m.on_train_batch_end(None, b, i)
         moved.append(any(not torch.equal(a, p) for a, p in zip(t0, m.target_encoder.parameters())))
     assert moved == [True, False]
-
-
-##---------------------------------------------------------------- linear skip (past target -> forecast)
-@pytest.mark.parametrize('norm', NORMS)
-def test_linear_skip(norm):
-    m = make_model(linear_skip=True, normalization=norm).eval()
-    m0 = make_model(normalization=norm).eval()
-    m0.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith('skip.')})
-    b = make_batch()
-    assert torch.equal(m(b), m0(b)), 'zero-initialised skip must not change the forecast'
-    torch.nn.init.normal_(m.skip.weight, std=0.1)
-    out = m(b)
-    assert out.shape == (B, H, 1, 3) and not torch.equal(out, m0(b))
-    b2 = dict(b); del b2['y']
-    assert torch.equal(out, m(b2))
-    ##the skip reads only the past target: changing a covariate leaves the skip contribution unchanged
-    b3 = dict(b); xp = b['x_num_past'].clone(); xp[:, :, PAST.index('load')] += 1.0; b3['x_num_past'] = xp
-    assert not torch.equal(m(b3), out)
-
-
-def test_linear_skip_trains():
-    m = make_model(linear_skip=True).train()
-    loss, _ = m._compute_step_loss(make_batch()); loss.backward()
-    assert any(_grads(m.skip.parameters()))
