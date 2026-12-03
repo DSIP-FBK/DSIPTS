@@ -45,9 +45,10 @@ def read_paper(s, path=PAPER, refs=REFS):
     fn = os.path.join(path, f'weather_{s}_tot_predictions.csv')
     if not os.path.exists(fn):
         return {}
-    p = pd.read_csv(fn,
-                    usecols=['lag', 'y', 'y_pred', 'y_q0.5', 'prediction_time', 'model'], parse_dates=['prediction_time'])
-    p['y_pred'] = p['y_pred'].fillna(p['y_q0.5'])   ##probabilistic models (Chronos-2): median as point forecast
+    p = pd.read_csv(fn, usecols=lambda c: c in ('lag', 'y', 'y_pred', 'y_q0.5', 'prediction_time', 'model'),
+                    parse_dates=['prediction_time'])
+    if 'y_q0.5' in p:
+        p['y_pred'] = p['y_pred'].fillna(p['y_q0.5'])   ##probabilistic models (Chronos-2): median as point forecast
     out = {}
     for name, pref in refs.items():
         sub = p[p['model'].str.startswith(pref)]
