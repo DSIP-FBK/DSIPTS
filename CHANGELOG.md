@@ -1,3 +1,13 @@
+## 1.11.0 
+- GroupedTransformer: training-time options of s4casting's Nov 2026 transformer recipe (`configs/transformer.toml`),
+  all off by default (same model, same checkpoint keys, same outputs): `cpm_p_max`, `cpm_min_patches`,
+  `cpm_max_patches`, `cpm_min_context_steps` = Contiguous Patch Masking of the target past (TiRex), hidden blocks
+  added to the loss (mean over future + hidden steps, as s4casting; gmm_nll, quantile, l1/mse);
+  `covariate_dropout` + `covariate_horizon_dropout_p` (random subset of covariates dropped, kept ones cut over the
+  forecast window); `context_min_steps` (random context length); `target_clamp` (targets clamped in the loss to the
+  past mean +- norm_clamp*std). Active in training mode only. Head output cast to float32 (bf16 autocast).
+  Tests: `tests/test_grouped_transformer.py`.
+
 ## 1.10.0
 - Learning rate schedulers (`dsipts/models/schedulers.py`): `scheduler_config` keeps None = no scheduler (default) and a
   dict without `type` = StepLR per epoch (unchanged), and adds `type: cosine` stepped after every optimizer step:
