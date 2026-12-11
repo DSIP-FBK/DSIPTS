@@ -1,0 +1,41 @@
+# @package _global_
+## Saturn-10M (Forgis) pretrained encoder + TiDE-like head trained here (2026-12-11, first comparability test).
+## Optional dependency (CC BY-NC-SA 4.0), installed in the cluster venv from a clone of github.com/Forgis-Labs/Saturn.
+## Weights downloaded on the login node, export HF_HUB_OFFLINE=1 before launching.
+## Launch with model_configs.freeze=backbone,none (head only / full fine-tune), same lr for both.
+
+model:
+  type: 'saturn'
+  retrain: true
+  restart: false
+ts:
+  name: 'weather'
+  version: 1
+  enrich: []
+  use_covariates: true
+  use_future_covariates: false
+  silly: false
+
+model_configs:
+  model_path: 'saturn-10m'
+  pretrained: true
+  freeze: 'backbone'
+  readout: 'middle'
+  use_past_covariates: true
+  use_categorical: false
+  context_dim: 32
+  fut_proj_dim: 4
+  hidden_size: 128
+  dropout_rate: 0.1
+  optim: torch.optim.Adam
+  persistence_weight: 0.0
+  loss_type: 'l1'
+  quantiles: []
+train_config:
+  batch_size: 64
+  max_epochs: 100
+  patience: 15
+  auto_lr_find: false
+optim_config:
+  lr: 0.0001
+  weight_decay: 0.0
