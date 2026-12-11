@@ -22,7 +22,8 @@ def make_model(**kw):
     torch.manual_seed(0)
     conf = dict(verbose=False, past_steps=L, future_steps=H, past_channels=len(PAST), future_channels=len(FUT),
                 out_channels=len(TGT), embs_past=[CARD[c] for c in CAT_PAST], embs_fut=[CARD[c] for c in CAT_FUT],
-                quantiles=[0.1, 0.5, 0.9], model_path='saturn-1m', pretrained=False, dropout_rate=0.0)
+                quantiles=[0.1, 0.5, 0.9], model_path='saturn-1m', pretrained=False, dropout_rate=0.0,
+                last_steps=16)
     conf.update(kw)
     return Saturn(**conf)
 
@@ -41,7 +42,8 @@ def make_batch():
 
 
 @pytest.mark.parametrize('readout', ['middle', 'final'])
-@pytest.mark.parametrize('kw', [dict(), dict(quantiles=[]), dict(use_past_covariates=False)])
+@pytest.mark.parametrize('kw', [dict(), dict(quantiles=[]), dict(use_past_covariates=False), dict(last_steps=0),
+                                dict(last_steps=L)])
 def test_shape(readout, kw):
     m = make_model(readout=readout, **kw).eval()
     out = m(make_batch())
@@ -90,6 +92,21 @@ def test_output_scale():
     b = make_batch()
     mu = b['x_num_past'][:, :, [PAST.index(t) for t in TGT]].mean(dim=1)
     torch.testing.assert_close(m(b), mu[:, None, :, None].expand(B, H, len(TGT), 3))
+
+
+def test_last_steps_reach_the_head():
+    """swap the last two values of a target (same window statistics): with the head blind to the encoder tokens, the
+    forecast changes only through the raw last values, so with last_steps=0 it must not change"""
+    b = make_batch()
+    xp = b['x_num_past'].clone(); j = PAST.index(TGT[0]); xp[:, [-1, -2], j] = xp[:, [-2, -1], j]
+    b2 = dict(b); b2['x_num_past'] = xp
+    for ls, changes in [(16, True), (0, False)]:
+        m = make_model(last_steps=ls).eval()
+        nd = m.skip.in_features - ls
+        with torch.no_grad():
+            m.skip.weight[:, :nd] = 0; m.to_context.weight[:, :nd] = 0
+        ## (mean / std of the swapped window are equal up to float rounding)
+        assert (not torch.allclose(m(b), m(b2), atol=1e-5)) == changes
 
 
 def test_freeze_backbone():

@@ -7,7 +7,8 @@
   encoder as channels), with the future covariates both as a whole-horizon summary (`fut_proj_dim`) and per step; the
   output is window mean + std x head. Options: `freeze` (`backbone` = frozen encoder in eval mode, default, or
   `none`), `readout` (`middle` = block 4 of 8, default, or `final`), `use_past_covariates`, `use_categorical`,
-  `pretrained=False` (random weights, no download). Point losses, quantiles, crps; no gmm, no classification. Note:
+  `pretrained=False` (random weights, no download), `last_steps` (last raw values of each target, standardised over the
+  window, fed to the head: helps at short lags; default 0 = off). Point losses, quantiles, crps; no gmm, no classification. Note:
   the encoder is not scale invariant (it re-injects the channel level), results depend on the dsipts scaler.
   hydra example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.
 

@@ -38,6 +38,7 @@ model_configs:
   use_categorical: true         # past categorical variables enter the encoder as raw-code channels
   context_dim: 32
   fut_proj_dim: 4               # per-step size of the whole-horizon summary of the future covariates
+  last_steps: 16                # last raw values of each target fed to the head (16 = one patch), 0 = off
   hidden_size: 128
   dropout_rate: 0.1
 

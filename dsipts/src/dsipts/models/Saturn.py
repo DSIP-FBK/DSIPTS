@@ -51,6 +51,7 @@ class Saturn(Base):
                  use_categorical:bool = True,
                  context_dim:int = 32,
                  fut_proj_dim:int = 4,
+                 last_steps:int = 0,
                  hidden_size:int = 128,
                  dropout_rate:float = 0.1,
                  **kwargs)->None:
@@ -66,11 +67,14 @@ class Saturn(Base):
         Head (trained here, TiDE-like), in the standardised space of each target:
             f_h    = [x_num_future[h], emb(x_cat_future[h], step h)]   (future covariates of step h)
             g      = flatten_h(Linear_proj(f_h))                       (WHOLE horizon, fut_proj_dim per step)
-            ctx_h  = Linear([z_c, g])[h] + target_emb_c                (context_dim per future step h)
-            out_h  = Linear_skip(z_c)[h] + MLP([ctx_h, f_h])           (mul values)
+            r_c    = (x_c[-last_steps:] - mu_c) / sigma_c              (last raw values of target c, standardised)
+            ctx_h  = Linear([z_c, r_c, g])[h] + target_emb_c           (context_dim per future step h)
+            out_h  = Linear_skip([z_c, r_c])[h] + MLP([ctx_h, f_h])    (mul values)
             y_hat  = mu_c + sigma_c * out_h                            (window mean / std of target c)
         Every step sees the covariates of the whole horizon through g (e.g. a long cold spell) and those of its
-        own step through the MLP; future covariates are known at forecast time, so there is no leakage.
+        own step through the MLP; future covariates are known at forecast time, so there is no leakage. The raw
+        last values r_c give the head the last observation and the recent dynamics, which the patch tokens (16 steps,
+        standardised over the whole window) blur: they matter at short lags.
         Future columns that are targets (idx_target_future) are zeroed (they would leak y). A variable that is
         both past and future enters the encoder (past values) and the head (future values).
 
@@ -90,6 +94,8 @@ class Saturn(Base):
                 categorical variables always enter the head through embeddings (embs_fut).
             context_dim (int): size of the per-step context vector.
             fut_proj_dim (int): size of each step's projection in the whole-horizon summary g (TiDE's r).
+            last_steps (int): last raw (window-standardised) values of each target fed to the head, 0 = none
+                (default, keeps the models trained before the option loadable); 16 = one patch is a good start.
             hidden_size (int): hidden size of the per-step MLP.
             dropout_rate (float): dropout in the head.
         """
@@ -122,14 +128,16 @@ class Saturn(Base):
 
         ## head
         self.context_dim = context_dim
-        self.skip = nn.Linear(N*d, H*self.mul)
+        assert 0<=last_steps<=self.past_steps, f'Saturn: last_steps must be in [0, past_steps], got {last_steps}'
+        self.last_steps = last_steps
+        self.skip = nn.Linear(N*d + last_steps, H*self.mul)
         self.target_emb = nn.Parameter(torch.zeros(self.out_channels, context_dim))
         ## future categorical variables + the step index (learned positional embedding, also when there is none)
         self.emb_fut = Embedding_cat_variables(H, self.emb_dim, self.embs_fut, reduction_mode=self.reduction_mode,
                                                use_classical_positional_encoder=self.use_classical_positional_encoder, device=self.device)
         n_fut = self.future_channels + self.emb_fut.output_channels
         self.fut_proj = nn.Linear(n_fut, fut_proj_dim)
-        self.to_context = nn.Linear(N*d + H*fut_proj_dim, H*context_dim)
+        self.to_context = nn.Linear(N*d + last_steps + H*fut_proj_dim, H*context_dim)
         self.mlp = nn.Sequential(nn.Linear(context_dim+n_fut, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
                                  nn.Linear(hidden_size, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
                                  nn.Linear(hidden_size, self.mul))
@@ -177,6 +185,14 @@ class Saturn(Base):
         tok = out.hidden_states[SATURN_MIDDLE] if self.readout=='middle' else out.tokens   # (B, N, C, d)
         z = tok[:, :, :n_tgt].permute(0, 2, 1, 3).reshape(B, n_tgt, -1).float()            # (B, n_tgt, N*d)
 
+        ## window statistics of the targets (the ones Saturn normalises with): head space and output scale
+        xt = x[:, :, tgt_idx]
+        mu = xt.mean(dim=1)
+        sigma = (((xt-mu[:, None])**2).mean(dim=1)+1e-5).sqrt()
+        if self.last_steps>0:
+            r = ((xt[:, L-self.last_steps:]-mu[:, None])/sigma[:, None]).permute(0, 2, 1)    # (B, n_tgt, last_steps)
+            z = torch.cat([z, r], dim=-1)
+
         skip = self.skip(z).reshape(B, n_tgt, H, self.mul)
 
         fut = [self.emb_fut(B, batch['x_cat_future'] if 'x_cat_future' in batch.keys() else None)]
@@ -192,9 +208,6 @@ class Saturn(Base):
         fut = fut[:, None].expand(B, n_tgt, H, fut.shape[-1])
         res = skip + self.mlp(torch.cat([ctx, fut], dim=-1))                                # (B, n_tgt, H, mul)
 
-        ## back to the input scale with the window statistics Saturn normalises with
-        xt = x[:, :, tgt_idx]
-        mu = xt.mean(dim=1)
-        sigma = (((xt-mu[:, None])**2).mean(dim=1)+1e-5).sqrt()
+        ## back to the input scale
         res = mu[:, :, None, None] + sigma[:, :, None, None]*res
         return res.permute(0, 2, 1, 3)                                                      # (B, H, n_tgt, mul)
