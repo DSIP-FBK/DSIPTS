@@ -43,7 +43,7 @@ def make_batch():
 
 @pytest.mark.parametrize('readout', ['middle', 'final'])
 @pytest.mark.parametrize('kw', [dict(), dict(quantiles=[]), dict(use_past_covariates=False), dict(last_steps=0),
-                                dict(last_steps=L), dict(head='dense')])
+                                dict(last_steps=L)])
 def test_shape(readout, kw):
     m = make_model(readout=readout, **kw).eval()
     out = m(make_batch())
@@ -97,21 +97,17 @@ def _blind_head(m, ls):
     """zero the weights that read the encoder tokens: the head then sees only the raw last values"""
     nd = m.encoder.d_model*(-(-m.past_steps//16))
     with torch.no_grad():
-        if m.head=='mlp':
-            m.in_window.weight[:, :nd] = 0
-        else:
-            m.skip.weight[:, :nd] = 0; m.to_context.weight[:, :nd] = 0
+        m.in_window.weight[:, :nd] = 0
 
 
-@pytest.mark.parametrize('head', ['mlp', 'dense'])
-def test_last_steps_reach_the_head(head):
+def test_last_steps_reach_the_head():
     """swap the last two values of a target (same window statistics): with the head blind to the encoder tokens, the
     forecast changes only through the raw last values, so with last_steps=0 it must not change"""
     b = make_batch()
     xp = b['x_num_past'].clone(); j = PAST.index(TGT[0]); xp[:, [-1, -2], j] = xp[:, [-2, -1], j]
     b2 = dict(b); b2['x_num_past'] = xp
     for ls, changes in [(16, True), (0, False)]:
-        m = make_model(last_steps=ls, head=head).eval()
+        m = make_model(last_steps=ls).eval()
         _blind_head(m, ls)
         ## (mean / std of the swapped window are equal up to float rounding)
         assert (not torch.allclose(m(b), m(b2), atol=1e-5)) == changes
@@ -119,7 +115,7 @@ def test_last_steps_reach_the_head(head):
 
 def test_head_size():
     """the shared-MLP head is small: at the paper's weather setting (144 steps, H=60, saturn-10m width 320) the
-    dense head had 5.5M parameters in to_context alone"""
+    first (per-step, removed) head had 6.2M"""
     m = make_model(model_path='saturn-10m', past_steps=144, future_steps=60, quantiles=[])
     n_head = sum(p.numel() for n, p in m.named_parameters() if not n.startswith('encoder.'))
     assert n_head < 1_000_000, n_head
