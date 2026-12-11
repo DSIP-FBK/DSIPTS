@@ -23,7 +23,8 @@ model_configs:
   readout: 'middle'
   use_past_covariates: true
   use_categorical: false
-  context_dim: 32
+  head: 'mlp'                   # one MLP shared by the future steps ('dense' = first version, only to reload old runs)
+  context_dim: 32               # head: dense only
   fut_proj_dim: 4
   last_steps: 0                 # last raw values of each target fed to the head (16 = one patch), 0 = off
   hidden_size: 128

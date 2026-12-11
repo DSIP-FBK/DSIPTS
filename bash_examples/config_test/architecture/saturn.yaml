@@ -36,7 +36,8 @@ model_configs:
   readout: 'middle'             # 'middle' = block 4 of 8 (Saturn's choice on CAFE), 'final' = last tokens
   use_past_covariates: true     # false = only the targets enter the encoder
   use_categorical: true         # past categorical variables enter the encoder as raw-code channels
-  context_dim: 32
+  head: 'mlp'                   # one MLP shared by the future steps ('dense' = first version, only to reload old runs)
+  context_dim: 32               # head: dense only
   fut_proj_dim: 4               # per-step size of the whole-horizon summary of the future covariates
   last_steps: 16                # last raw values of each target fed to the head (16 = one patch), 0 = off
   hidden_size: 128

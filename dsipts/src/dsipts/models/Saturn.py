@@ -52,6 +52,7 @@ class Saturn(Base):
                  context_dim:int = 32,
                  fut_proj_dim:int = 4,
                  last_steps:int = 0,
+                 head:str = 'mlp',
                  hidden_size:int = 128,
                  dropout_rate:float = 0.1,
                  **kwargs)->None:
@@ -68,13 +69,19 @@ class Saturn(Base):
             f_h    = [x_num_future[h], emb(x_cat_future[h], step h)]   (future covariates of step h)
             g      = flatten_h(Linear_proj(f_h))                       (WHOLE horizon, fut_proj_dim per step)
             r_c    = (x_c[-last_steps:] - mu_c) / sigma_c              (last raw values of target c, standardised)
-            ctx_h  = Linear([z_c, r_c, g])[h] + target_emb_c           (context_dim per future step h)
-            out_h  = Linear_skip([z_c, r_c])[h] + MLP([ctx_h, f_h])    (mul values)
+            out_h  = MLP([z_c, r_c, g, f_h]) (+ target_emb_c)          (ONE MLP shared by all future steps, mul values)
             y_hat  = mu_c + sigma_c * out_h                            (window mean / std of target c)
         Every step sees the covariates of the whole horizon through g (e.g. a long cold spell) and those of its
         own step through the MLP; future covariates are known at forecast time, so there is no leakage. The raw
         last values r_c give the head the last observation and the recent dynamics, which the patch tokens (16 steps,
         standardised over the whole window) blur: they matter at short lags.
+        The MLP is the same for every step h, which it tells apart through f_h (the step embedding is in it): no
+        per-step weights, so the head stays small (about (N*d)*hidden_size, ~0.4M for 144 steps with saturn-10m) and
+        close steps get close forecasts. Its first layer is split: W [z_c, r_c, g] is computed once per window and
+        W' f_h once per step, then summed (= the same Linear on the concatenation).
+        head='dense' is the first version (per-step projection Linear([z_c, r_c, g]) -> H*context_dim + linear skip
+        to H*mul, then MLP([ctx_h, f_h])): 5.5M parameters at H=60, it overfits after one epoch and gives jagged
+        trajectories. Kept only to reload the models trained with it.
         Future columns that are targets (idx_target_future) are zeroed (they would leak y). A variable that is
         both past and future enters the encoder (past values) and the head (future values).
 
@@ -92,8 +99,10 @@ class Saturn(Base):
             use_past_covariates (bool): False = only the target channels enter the encoder.
             use_categorical (bool): past categorical variables enter the encoder as raw-code channels. The future
                 categorical variables always enter the head through embeddings (embs_fut).
-            context_dim (int): size of the per-step context vector.
+            context_dim (int): size of the per-step context vector (head='dense' only).
             fut_proj_dim (int): size of each step's projection in the whole-horizon summary g (TiDE's r).
+            head (str): 'mlp' = one MLP shared by the future steps (default); 'dense' = first version, only to
+                reload the models trained with it.
             last_steps (int): last raw (window-standardised) values of each target fed to the head, 0 = none
                 (default, keeps the models trained before the option loadable); 16 = one patch is a good start.
             hidden_size (int): hidden size of the per-step MLP.
@@ -130,24 +139,37 @@ class Saturn(Base):
         self.context_dim = context_dim
         assert 0<=last_steps<=self.past_steps, f'Saturn: last_steps must be in [0, past_steps], got {last_steps}'
         self.last_steps = last_steps
-        self.skip = nn.Linear(N*d + last_steps, H*self.mul)
-        self.target_emb = nn.Parameter(torch.zeros(self.out_channels, context_dim))
+        assert head in ['mlp','dense'], f"Saturn: head must be 'mlp' or 'dense', got {head}"
+        self.head = head
+        n_in = N*d + last_steps
         ## future categorical variables + the step index (learned positional embedding, also when there is none)
         self.emb_fut = Embedding_cat_variables(H, self.emb_dim, self.embs_fut, reduction_mode=self.reduction_mode,
                                                use_classical_positional_encoder=self.use_classical_positional_encoder, device=self.device)
         n_fut = self.future_channels + self.emb_fut.output_channels
         self.fut_proj = nn.Linear(n_fut, fut_proj_dim)
-        self.to_context = nn.Linear(N*d + last_steps + H*fut_proj_dim, H*context_dim)
-        self.mlp = nn.Sequential(nn.Linear(context_dim+n_fut, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
-                                 nn.Linear(hidden_size, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
-                                 nn.Linear(hidden_size, self.mul))
+        if head=='mlp':
+            ## first layer of the shared MLP, split into the per-window part and the per-step part
+            self.in_window = nn.Linear(n_in + H*fut_proj_dim, hidden_size)
+            self.in_step = nn.Linear(n_fut, hidden_size, bias=False)
+            self.target_emb = nn.Parameter(torch.zeros(self.out_channels, hidden_size))
+            self.mlp = nn.Sequential(nn.GELU(), nn.Dropout(dropout_rate),
+                                     nn.Linear(hidden_size, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
+                                     nn.Linear(hidden_size, self.mul))
+        else:
+            self.skip = nn.Linear(n_in, H*self.mul)
+            self.target_emb = nn.Parameter(torch.zeros(self.out_channels, context_dim))
+            self.to_context = nn.Linear(n_in + H*fut_proj_dim, H*context_dim)
+            self.mlp = nn.Sequential(nn.Linear(context_dim+n_fut, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
+                                     nn.Linear(hidden_size, hidden_size), nn.GELU(), nn.Dropout(dropout_rate),
+                                     nn.Linear(hidden_size, self.mul))
 
         if freeze=='backbone':
             for p in self.encoder.parameters():
                 p.requires_grad = False
         n_enc = sum(p.numel() for p in self.encoder.parameters())
         n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        beauty_string(f'Saturn {model_path} (pretrained={pretrained}, freeze={freeze}, readout={readout}): encoder {n_enc} parameters, {n_train} trainable, {N} patches','info',self.verbose)
+        n_head = sum(p.numel() for n, p in self.named_parameters() if not n.startswith('encoder.'))
+        beauty_string(f'Saturn {model_path} (pretrained={pretrained}, freeze={freeze}, readout={readout}): encoder {n_enc} parameters, head {n_head}, {n_train} trainable, {N} patches','info',self.verbose)
 
     def can_be_compiled(self):
         return False
@@ -193,8 +215,6 @@ class Saturn(Base):
             r = ((xt[:, L-self.last_steps:]-mu[:, None])/sigma[:, None]).permute(0, 2, 1)    # (B, n_tgt, last_steps)
             z = torch.cat([z, r], dim=-1)
 
-        skip = self.skip(z).reshape(B, n_tgt, H, self.mul)
-
         fut = [self.emb_fut(B, batch['x_cat_future'] if 'x_cat_future' in batch.keys() else None)]
         if self.future_channels>0:
             xf = batch['x_num_future'].float()
@@ -204,9 +224,15 @@ class Saturn(Base):
             fut.insert(0, xf)
         fut = torch.cat(fut, dim=2)                                                         # (B, H, n_fut)
         g = self.fut_proj(fut).reshape(B, 1, -1).expand(B, n_tgt, -1)                       # whole horizon
-        ctx = self.to_context(torch.cat([z, g], dim=-1)).reshape(B, n_tgt, H, self.context_dim) + self.target_emb[:n_tgt, None, :]
-        fut = fut[:, None].expand(B, n_tgt, H, fut.shape[-1])
-        res = skip + self.mlp(torch.cat([ctx, fut], dim=-1))                                # (B, n_tgt, H, mul)
+        zg = torch.cat([z, g], dim=-1)
+        if self.head=='mlp':
+            hid = self.in_window(zg)[:, :, None] + self.in_step(fut)[:, None] + self.target_emb[:n_tgt, None, :]
+            res = self.mlp(hid)                                                             # (B, n_tgt, H, mul)
+        else:
+            skip = self.skip(z).reshape(B, n_tgt, H, self.mul)
+            ctx = self.to_context(zg).reshape(B, n_tgt, H, self.context_dim) + self.target_emb[:n_tgt, None, :]
+            fut = fut[:, None].expand(B, n_tgt, H, fut.shape[-1])
+            res = skip + self.mlp(torch.cat([ctx, fut], dim=-1))                            # (B, n_tgt, H, mul)
 
         ## back to the input scale
         res = mu[:, :, None, None] + sigma[:, :, None, None]*res
