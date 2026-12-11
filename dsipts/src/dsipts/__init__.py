@@ -33,6 +33,7 @@ from .models.ModernTCN import ModernTCN
 from .models.Timestral import Timestral
 from .models.GroupedTransformer import GroupedTransformer
 from .models.JEPA import JEPA
+from .models.Saturn import Saturn
 
 from .version import __version__
 try:
@@ -54,5 +55,5 @@ __all__ = [
     "Informer", "VVA", "VQVAEA", "CrossFormer", "Autoformer", "PatchTST",
     "Diffusion", "DilatedConvED", "TIDE", "ITransformer", "TimeXER",
     "TTM", "Samformer", "Duet", "Base", "Simple","TimesNet","TimeKAN",
-    "Chronos2","ModernTCN","Timestral","GroupedTransformer","JEPA"
+    "Chronos2","ModernTCN","Timestral","GroupedTransformer","JEPA","Saturn"
 ]

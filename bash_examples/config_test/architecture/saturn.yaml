@@ -1,0 +1,54 @@
+# @package _global_
+# Saturn (Forgis) pretrained ENCODER + forecasting head trained here, see dsipts/src/dsipts/models/Saturn.py
+#
+# LICENSE / INSTALL
+#   Saturn code and weights are CC BY-NC-SA 4.0 (non commercial): it is NOT shipped with dsipts, install it in
+#   the same environment with
+#       pip install git+https://github.com/Forgis-Labs/Saturn        (or: uv pip install --no-deps git+...)
+#
+# WEIGHTS
+#   Forgis/saturn-{1m,10m,20m} are downloaded from the HF Hub the first time the model is built (also when it
+#   is reloaded for inference, the checkpoint is loaded on top), then read from the HF cache. Offline nodes:
+#   download once on the login node
+#       python -c "from saturn import load_pretrained; load_pretrained('saturn-10m')"
+#   and export HF_HUB_OFFLINE=1 in the job, or set model_path to a local dir with config.json + model.safetensors.
+#
+# NO ZERO-SHOT: Saturn has no forecasting head, the head is always trained.
+#   freeze: backbone = frozen encoder (eval mode) + head (the intended use), freeze: none = full fine-tune (small lr).
+#   Windows of 512 steps are what the encoder was trained on; past_steps should be a multiple of 16.
+
+model:
+  type: 'saturn'
+  retrain: true
+  restart: false
+
+ts:
+  name: 'test'
+  version: 1
+  enrich: ['hour']
+  use_covariates: true
+  use_future_covariates: true
+
+model_configs:
+  model_path: 'saturn-10m'      # or saturn-1m / saturn-20m, a HF repo id or a local dir
+  pretrained: true              # false = random weights, no download
+  freeze: 'backbone'            # 'backbone' = train only the head, 'none' = fine-tune everything
+  readout: 'middle'             # 'middle' = block 4 of 8 (Saturn's choice on CAFE), 'final' = last tokens
+  use_past_covariates: true     # false = only the targets enter the encoder
+  use_categorical: true         # past categorical variables enter the encoder as raw-code channels
+  context_dim: 32
+  fut_proj_dim: 4               # per-step size of the whole-horizon summary of the future covariates
+  hidden_size: 128
+  dropout_rate: 0.1
+
+  loss_type: 'l1'
+  persistence_weight: 0.0
+  quantiles: []
+
+train_config:
+  batch_size: 64   # tokens = past_steps/16 * channels: reduce it with many variables
+  max_epochs: 2
+
+optim_config:
+  lr: 0.001        # frozen backbone: head only. With freeze: none use 1e-5 .. 1e-4
+  weight_decay: 0.0

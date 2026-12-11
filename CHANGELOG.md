@@ -1,3 +1,16 @@
+## Unreleased (next release)
+- New model `Saturn` (`dsipts/models/Saturn.py`): wrapper around the Saturn pretrained time-series ENCODER (Forgis,
+  https://github.com/Forgis-Labs/Saturn, `saturn-1m/10m/20m` on the HF Hub). Code and weights are CC BY-NC-SA 4.0
+  (non commercial), NOT vendored: optional dependency (`pip install git+https://github.com/Forgis-Labs/Saturn`),
+  imported only when the model is built. Saturn has no forecasting head, so there is no zero-shot: a TiDE-like head is
+  trained on the tokens of the target channels (past targets + past covariates + past categorical codes enter the
+  encoder as channels), with the future covariates both as a whole-horizon summary (`fut_proj_dim`) and per step; the
+  output is window mean + std x head. Options: `freeze` (`backbone` = frozen encoder in eval mode, default, or
+  `none`), `readout` (`middle` = block 4 of 8, default, or `final`), `use_past_covariates`, `use_categorical`,
+  `pretrained=False` (random weights, no download). Point losses, quantiles, crps; no gmm, no classification. Note:
+  the encoder is not scale invariant (it re-injects the channel level), results depend on the dsipts scaler.
+  hydra example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.
+
 ## 1.11.0 
 - GroupedTransformer: training-time options of s4casting's Nov 2026 transformer recipe (`configs/transformer.toml`),
   all off by default (same model, same checkpoint keys, same outputs): `cpm_p_max`, `cpm_min_patches`,
