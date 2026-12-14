@@ -51,6 +51,7 @@ class Saturn(Base):
                  use_categorical:bool = True,
                  fut_proj_dim:int = 4,
                  last_steps:int = 0,
+                 anchor:str = 'mean',
                  hidden_size:int = 128,
                  dropout_rate:float = 0.1,
                  **kwargs)->None:
@@ -68,7 +69,10 @@ class Saturn(Base):
             g      = flatten_h(Linear_proj(f_h))                       (WHOLE horizon, fut_proj_dim per step)
             r_c    = (x_c[-last_steps:] - mu_c) / sigma_c              (last raw values of target c, standardised)
             out_h  = MLP([z_c, r_c, g, f_h]) (+ target_emb_c)          (ONE MLP shared by all future steps, mul values)
-            y_hat  = mu_c + sigma_c * out_h                            (window mean / std of target c)
+            y_hat  = a_c + sigma_c * out_h                             (sigma_c = window std of target c)
+        a_c is the window mean mu_c (anchor='mean') or the last observed value x_c[-1] (anchor='last'): with 'last'
+        a zero head output is persistence and the head learns the deviation from the last value, which is what
+        matters at short lags (with 'mean' the head must rebuild the last value from the tokens).
         Every step sees the covariates of the whole horizon through g (e.g. a long cold spell) and those of its
         own step through the MLP; future covariates are known at forecast time, so there is no leakage. The raw
         last values r_c give the head the last observation and the recent dynamics, which the patch tokens (16 steps,
@@ -99,6 +103,8 @@ class Saturn(Base):
             fut_proj_dim (int): size of each step's projection in the whole-horizon summary g (TiDE's r).
             last_steps (int): last raw (window-standardised) values of each target fed to the head, 0 = none
                 (default, keeps the models trained before the option loadable); 16 = one patch is a good start.
+            anchor (str): 'mean' (default, keeps the models trained before the option loadable) or 'last': the level
+                the head output is added to, the window mean or the last observed value of each target.
             hidden_size (int): hidden size of the per-step MLP.
             dropout_rate (float): dropout in the head.
         """
@@ -107,6 +113,8 @@ class Saturn(Base):
 
         assert self.n_classes==0, 'Saturn: classification is not supported'
         assert freeze in ['none','backbone'], f"Saturn: freeze must be 'none' or 'backbone' (the head is always trained), got {freeze}"
+        assert anchor in ['mean','last'], f"Saturn: anchor must be 'mean' or 'last', got {anchor}"
+        self.anchor = anchor
         assert readout in ['middle','final'], f"Saturn: readout must be 'middle' or 'final', got {readout}"
         try:
             from saturn import load_pretrained, SaturnEncoder, get_config
@@ -211,5 +219,6 @@ class Saturn(Base):
         res = self.mlp(hid)                                                                 # (B, n_tgt, H, mul)
 
         ## back to the input scale
-        res = mu[:, :, None, None] + sigma[:, :, None, None]*res
+        a = mu if self.anchor=='mean' else xt[:, -1]
+        res = a[:, :, None, None] + sigma[:, :, None, None]*res
         return res.permute(0, 2, 1, 3)                                                      # (B, H, n_tgt, mul)

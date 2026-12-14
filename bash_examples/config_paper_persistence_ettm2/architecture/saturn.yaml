@@ -25,6 +25,7 @@ model_configs:
   use_categorical: false
   fut_proj_dim: 4
   last_steps: 0                 # last raw values of each target fed to the head (16 = one patch), 0 = off
+  anchor: mean                  # level the head output is added to: mean = window mean, last = last value (zero head = persistence)
   hidden_size: 128
   dropout_rate: 0.1
   optim: torch.optim.Adam

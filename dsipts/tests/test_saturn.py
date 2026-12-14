@@ -43,7 +43,7 @@ def make_batch():
 
 @pytest.mark.parametrize('readout', ['middle', 'final'])
 @pytest.mark.parametrize('kw', [dict(), dict(quantiles=[]), dict(use_past_covariates=False), dict(last_steps=0),
-                                dict(last_steps=L)])
+                                dict(last_steps=L), dict(anchor="last")])
 def test_shape(readout, kw):
     m = make_model(readout=readout, **kw).eval()
     out = m(make_batch())
@@ -83,14 +83,16 @@ def test_future_covariates_whole_horizon():
     assert diff[h] > 0 and torch.all(diff[torch.arange(H) != h] == 0)
 
 
-def test_output_scale():
-    """a zero head returns the window mean of each target: the head works in the standardised space.
-    (The encoder is NOT scale invariant: Saturn re-injects log(mu), log(sigma) as a level embedding.)"""
-    m = make_model().eval()
+@pytest.mark.parametrize('anchor', ['mean', 'last'])
+def test_output_scale(anchor):
+    """a zero head returns the anchor of each target (window mean, or last value = persistence): the head works
+    in the standardised space. (The encoder is NOT scale invariant: Saturn re-injects log(mu), log(sigma).)"""
+    m = make_model(anchor=anchor).eval()
     torch.nn.init.zeros_(m.mlp[-1].weight); torch.nn.init.zeros_(m.mlp[-1].bias)
     b = make_batch()
-    mu = b['x_num_past'][:, :, [PAST.index(t) for t in TGT]].mean(dim=1)
-    torch.testing.assert_close(m(b), mu[:, None, :, None].expand(B, H, len(TGT), 3))
+    xt = b['x_num_past'][:, :, [PAST.index(t) for t in TGT]]
+    a = xt.mean(dim=1) if anchor=='mean' else xt[:, -1]
+    torch.testing.assert_close(m(b), a[:, None, :, None].expand(B, H, len(TGT), 3))
 
 
 def _blind_head(m, ls):
