@@ -43,7 +43,7 @@ def make_batch():
 
 @pytest.mark.parametrize('readout', ['middle', 'final'])
 @pytest.mark.parametrize('kw', [dict(), dict(quantiles=[]), dict(use_past_covariates=False), dict(last_steps=0),
-                                dict(last_steps=L), dict(anchor="last")])
+                                dict(last_steps=L), dict(anchor="mean")])
 def test_shape(readout, kw):
     m = make_model(readout=readout, **kw).eval()
     out = m(make_batch())
@@ -109,7 +109,7 @@ def test_last_steps_reach_the_head():
     xp = b['x_num_past'].clone(); j = PAST.index(TGT[0]); xp[:, [-1, -2], j] = xp[:, [-2, -1], j]
     b2 = dict(b); b2['x_num_past'] = xp
     for ls, changes in [(16, True), (0, False)]:
-        m = make_model(last_steps=ls).eval()
+        m = make_model(last_steps=ls, anchor='mean').eval()   # with 'last' the swapped last value moves the output by itself
         _blind_head(m, ls)
         ## (mean / std of the swapped window are equal up to float rounding)
         assert (not torch.allclose(m(b), m(b2), atol=1e-5)) == changes

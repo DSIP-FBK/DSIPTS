@@ -8,8 +8,8 @@
   output is window mean + std x head. Options: `freeze` (`backbone` = frozen encoder in eval mode, default, or
   `none`), `readout` (`middle` = block 4 of 8, default, or `final`), `use_past_covariates`, `use_categorical`,
   `pretrained=False` (random weights, no download), `last_steps` (last raw values of each target, standardised over the
-  window, fed to the head: helps at short lags; default 0 = off), `anchor` (`mean` = output is window mean + std x head,
-  default, or `last` = last observed value + std x head, so a zero head is persistence). Head: ONE MLP shared by all future steps on [target tokens, last values,
+  window, fed to the head: helps at short lags; default 0 = off), `anchor` (`last` = output is last observed value + std x head,
+  default, a zero head is persistence; or `mean` = window mean + std x head, much worse at short lags). Head: ONE MLP shared by all future steps on [target tokens, last values,
   whole-horizon future summary, covariates + embedding of step h], ~0.4M parameters at 144 -> 60 steps. Point losses, quantiles, crps; no gmm, no classification. Note:
   the encoder is not scale invariant (it re-injects the channel level), results depend on the dsipts scaler.
   hydra example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.

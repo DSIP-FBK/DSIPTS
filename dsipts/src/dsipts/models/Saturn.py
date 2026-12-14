@@ -51,7 +51,7 @@ class Saturn(Base):
                  use_categorical:bool = True,
                  fut_proj_dim:int = 4,
                  last_steps:int = 0,
-                 anchor:str = 'mean',
+                 anchor:str = 'last',
                  hidden_size:int = 128,
                  dropout_rate:float = 0.1,
                  **kwargs)->None:
@@ -70,9 +70,10 @@ class Saturn(Base):
             r_c    = (x_c[-last_steps:] - mu_c) / sigma_c              (last raw values of target c, standardised)
             out_h  = MLP([z_c, r_c, g, f_h]) (+ target_emb_c)          (ONE MLP shared by all future steps, mul values)
             y_hat  = a_c + sigma_c * out_h                             (sigma_c = window std of target c)
-        a_c is the window mean mu_c (anchor='mean') or the last observed value x_c[-1] (anchor='last'): with 'last'
-        a zero head output is persistence and the head learns the deviation from the last value, which is what
-        matters at short lags (with 'mean' the head must rebuild the last value from the tokens).
+        a_c is the last observed value x_c[-1] (anchor='last', default) or the window mean mu_c (anchor='mean'): with
+        'last' a zero head output is persistence and the head learns the deviation from the last value, which is what
+        matters at short lags (with 'mean' the head must rebuild the last value from the tokens: on weather / ETTm2
+        MASE 0.88 / 0.60 instead of 0.83 / 0.54, much worse at short lags, jagged trajectories).
         Every step sees the covariates of the whole horizon through g (e.g. a long cold spell) and those of its
         own step through the MLP; future covariates are known at forecast time, so there is no leakage. The raw
         last values r_c give the head the last observation and the recent dynamics, which the patch tokens (16 steps,
@@ -103,8 +104,8 @@ class Saturn(Base):
             fut_proj_dim (int): size of each step's projection in the whole-horizon summary g (TiDE's r).
             last_steps (int): last raw (window-standardised) values of each target fed to the head, 0 = none
                 (default, keeps the models trained before the option loadable); 16 = one patch is a good start.
-            anchor (str): 'mean' (default, keeps the models trained before the option loadable) or 'last': the level
-                the head output is added to, the window mean or the last observed value of each target.
+            anchor (str): 'last' (default) or 'mean': the level the head output is added to, the last observed value
+                or the window mean of each target. Models trained before 2026-12-14 used 'mean'.
             hidden_size (int): hidden size of the per-step MLP.
             dropout_rate (float): dropout in the head.
         """
