@@ -18,6 +18,14 @@
   Notes: the encoder is not scale invariant (it re-injects the channel level), results depend on the dsipts scaler;
   it attends jointly over (patch, channel) tokens, so memory grows fast with many past channels.
   hydra example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.
+  Install (Saturn is not a dsipts dependency, add it to the same environment):
+      pip install git+https://github.com/Forgis-Labs/Saturn
+      # uv: uv pip install --no-deps git+https://github.com/Forgis-Labs/Saturn  (its deps torch / huggingface_hub /
+      #     safetensors are already there with dsipts)
+  Without it `Saturn(...)` raises an ImportError with this command. Weights: downloaded from the HF Hub
+  (`Forgis/saturn-10m`, ...) the first time the model is built, then read from the HF cache. Offline nodes: download
+  once where there is internet, `python -c "from saturn import load_pretrained; load_pretrained('saturn-10m')"`,
+  then `export HF_HUB_OFFLINE=1` in the jobs (or `model_path` = a local dir with config.json + model.safetensors).
 
 ## 1.11.0 
 - GroupedTransformer: training-time options of s4casting's Nov 2026 transformer recipe (`configs/transformer.toml`),
