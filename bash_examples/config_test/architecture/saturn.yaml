@@ -14,7 +14,8 @@
 #   and export HF_HUB_OFFLINE=1 in the job, or set model_path to a local dir with config.json + model.safetensors.
 #
 # NO ZERO-SHOT: Saturn has no forecasting head, the head is always trained.
-#   freeze: backbone = frozen encoder (eval mode) + head (the intended use), freeze: none = full fine-tune (small lr).
+#   freeze: none = full fine-tune (lr 1e-4, the best in our tests: weather / ETTm2 MASE 0.834 / 0.538 vs frozen 0.931 / 0.600),
+#   freeze: backbone = frozen encoder (eval mode) + head only.
 #   Windows of 512 steps are what the encoder was trained on; past_steps should be a multiple of 16.
 
 model:
@@ -32,12 +33,12 @@ ts:
 model_configs:
   model_path: 'saturn-10m'      # or saturn-1m / saturn-20m, a HF repo id or a local dir
   pretrained: true              # false = random weights, no download
-  freeze: 'backbone'            # 'backbone' = train only the head, 'none' = fine-tune everything
+  freeze: 'none'                # 'none' = fine-tune everything (recommended), 'backbone' = train only the head
   readout: 'middle'             # 'middle' = block 4 of 8 (Saturn's choice on CAFE), 'final' = last tokens
   use_past_covariates: true     # false = only the targets enter the encoder
   use_categorical: true         # past categorical variables enter the encoder as raw-code channels
   fut_proj_dim: 4               # per-step size of the whole-horizon summary of the future covariates
-  last_steps: 16                # last raw values of each target fed to the head (16 = one patch), 0 = off
+  last_steps: 0                 # last raw values of each target fed to the head (16 = one patch), 0 = off (no gain in our tests)
   anchor: last                  # level the head output is added to: last = last value (zero head = persistence), mean = window mean
   hidden_size: 128
   dropout_rate: 0.1
@@ -51,5 +52,5 @@ train_config:
   max_epochs: 2
 
 optim_config:
-  lr: 0.001        # frozen backbone: head only. With freeze: none use 1e-5 .. 1e-4
+  lr: 0.0001       # freeze: none. With freeze: backbone (head only) 1e-3 is fine
   weight_decay: 0.0
