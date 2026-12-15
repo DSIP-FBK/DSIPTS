@@ -1,31 +1,14 @@
 ## 1.12.0
-- New model `Saturn` (`dsipts/models/Saturn.py`): wrapper around the Saturn pretrained time-series ENCODER (Forgis,
-  https://github.com/Forgis-Labs/Saturn, `saturn-1m/10m/20m` on the HF Hub). Code and weights are CC BY-NC-SA 4.0
-  (non commercial), NOT vendored: optional dependency (`pip install git+https://github.com/Forgis-Labs/Saturn`),
-  imported only when the model is built. Saturn has no forecasting head, so there is no zero-shot: a TiDE-like head is
-  trained on the tokens of the target channels (past targets + past covariates + past categorical codes enter the
-  encoder as channels), with the future covariates both as a whole-horizon summary (`fut_proj_dim`) and per step.
-  Head: ONE MLP shared by all future steps on [target tokens, last values, whole-horizon future summary, covariates +
-  embedding of step h], ~0.4M parameters at 144 -> 60 steps; output = anchor + window std x head.
-  Options: `anchor` (`last` = last observed value, default, a zero head is persistence; `mean` = window mean, much
-  worse at short lags), `freeze` (`backbone` = frozen encoder in eval mode, default, or `none` = fine-tune
-  everything), `readout` (`middle` = block 4 of 8, default, or `final`), `use_past_covariates`, `use_categorical`,
-  `last_steps` (last raw values of each target fed to the head, default 0 = off; no gain in our tests),
-  `pretrained=False` (random weights, no download). Point losses, quantiles, crps; no gmm, no classification, no
-  torch.compile. Recommended: `freeze: none`, lr 1e-4, GPU; the released models were trained on 512-step windows.
-  On weather / ETTm2 (paper protocol, 1 seed) `freeze: none` + `anchor: last` gives test MASE 0.834 / 0.538, better
-  than iTransformer (0.912 / 0.546); frozen encoder 0.931 / 0.600.
-  Notes: the encoder is not scale invariant (it re-injects the channel level), results depend on the dsipts scaler;
-  it attends jointly over (patch, channel) tokens, so memory grows fast with many past channels.
-  hydra example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.
-  Install (Saturn is not a dsipts dependency, add it to the same environment):
+- New model `Saturn` (`dsipts/models/Saturn.py`): the Saturn pretrained time-series encoder (Forgis,
+  https://github.com/Forgis-Labs/Saturn) + a small forecasting head (one MLP shared by the future steps, ~0.4M
+  parameters) that sees the target tokens and the future covariates of the whole horizon; output = last observed
+  value + window std x head. No zero-shot: the head is always trained.
+  Main options: `freeze` (`none` = fine-tune, recommended with lr 1e-4; `backbone` = frozen encoder, default),
+  `anchor` (`last`, default, or `mean`), `model_path` (`saturn-1m/10m/20m`). No gmm, no classification.
+  License CC BY-NC-SA 4.0 (non commercial): optional dependency, not installed with dsipts:
       pip install git+https://github.com/Forgis-Labs/Saturn
-      # uv: uv pip install --no-deps git+https://github.com/Forgis-Labs/Saturn  (its deps torch / huggingface_hub /
-      #     safetensors are already there with dsipts)
-  Without it `Saturn(...)` raises an ImportError with this command. Weights: downloaded from the HF Hub
-  (`Forgis/saturn-10m`, ...) the first time the model is built, then read from the HF cache. Offline nodes: download
-  once where there is internet, `python -c "from saturn import load_pretrained; load_pretrained('saturn-10m')"`,
-  then `export HF_HUB_OFFLINE=1` in the jobs (or `model_path` = a local dir with config.json + model.safetensors).
+  Weights come from the HF Hub on first use; offline nodes: download them once, then `export HF_HUB_OFFLINE=1`.
+  Example `bash_examples/config_test/architecture/saturn.yaml`, tests `tests/test_saturn.py`.
 
 ## 1.11.0 
 - GroupedTransformer: training-time options of s4casting's Nov 2026 transformer recipe (`configs/transformer.toml`),
