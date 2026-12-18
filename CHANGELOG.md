@@ -1,3 +1,10 @@
+## 1.12.1
+- JEPA: two options, both off by default (same model, same outputs). `predictor_causal=False` (rollout `causal`):
+  bidirectional predictor, every future patch sees the known covariates of the whole horizon (y still never enters
+  forward). `mask_block>1` (masked pretraining): the hidden past patches are contiguous blocks of `mask_block`
+  patches instead of scattered ones. Tip: `n_context_tokens` above the number of past patches = the predictor
+  attends to every past encoder state. Tests in `tests/test_jepa.py`.
+
 ## 1.12.0
 - New model `Saturn` (`dsipts/models/Saturn.py`): the Saturn pretrained time-series encoder (Forgis,
   https://github.com/Forgis-Labs/Saturn) + a small forecasting head (one MLP shared by the future steps, ~0.4M

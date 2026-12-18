@@ -20,12 +20,12 @@ CARD = {'hour': 24, 'event': 3, 'dow': 7}
 NORMS = ['last', 'none', 'revin']
 
 
-def make_model(rollout='causal', randomize_head=True, **kw):
+def make_model(rollout='causal', randomize_head=True, n_context_tokens=3, **kw):
     torch.manual_seed(0)
     m = JEPA(verbose=False, past_steps=L, future_steps=H, past_channels=len(PAST), future_channels=len(FUT),
              out_channels=1, embs_past=[CARD[c] for c in CAT_PAST], embs_fut=[CARD[c] for c in CAT_FUT],
              quantiles=[0.1, 0.5, 0.9], patch_len=P, d_model=32, n_head=4, d_ff=64, n_layer_encoder=2,
-             n_layer_predictor=2, dropout_rate=0.0, n_context_tokens=3, rollout=rollout,
+             n_layer_predictor=2, dropout_rate=0.0, n_context_tokens=n_context_tokens, rollout=rollout,
              future_num_in_past=[PAST.index(v) if v in PAST else -1 for v in FUT],
              future_cat_in_past=[CAT_PAST.index(v) if v in CAT_PAST else -1 for v in CAT_FUT], **kw)
     if randomize_head:
@@ -355,3 +355,56 @@ def test_anchor_off_when_probe():
     m.zero_grad(); loss, _ = m._compute_step_loss(b); loss.backward(); m.on_train_batch_end(None, b, 0)
     m.zero_grad(); loss, y_hat = m._compute_step_loss(b)
     assert torch.allclose(loss, m.compute_loss(b, y_hat))
+
+
+def test_predictor_non_causal_sees_all_actions():
+    """predictor_causal=False: changing the covariates of the LAST patch changes the forecast of the earlier ones too,
+    and forward still never reads y"""
+    m = make_model(predictor_causal=False).eval()
+    b = make_batch()
+    out1 = m(b)
+    k = (H+P-1)//P - 1
+    b2 = dict(b); xf = b['x_num_future'].clone(); xf[:, k*P:] += 5.0; b2['x_num_future'] = xf
+    assert not torch.allclose(out1[:, :k*P], m(b2)[:, :k*P])
+    b3 = dict(b); del b3['y']
+    assert torch.equal(out1, m(b3))
+
+
+def test_full_context_tokens():
+    """n_context_tokens above the number of past patches = the predictor attends to every past state"""
+    m = make_model(n_context_tokens=1000)
+    assert m.n_ctx == m.n_p
+    assert m(make_batch()).shape == (B, H, 1, 3)
+
+
+@pytest.mark.parametrize('mb', [2, 3])
+def test_mask_block_contiguous(mb, monkeypatch):
+    """mask_block>1: the hidden past patches form runs of contiguous patches, n_hide of them"""
+    Lb = 120                                                  # 15 past patches
+    torch.manual_seed(0)
+    m = JEPA(verbose=False, past_steps=Lb, future_steps=H, past_channels=1, future_channels=0, out_channels=1,
+             embs_past=[], embs_fut=[], quantiles=[], patch_len=P, d_model=16, n_head=2, d_ff=32, n_layer_encoder=1, n_layer_predictor=1,
+             pretrain_task='masked', pretrain_steps=1, mask_ratio=0.4, mask_block=mb).train()
+    b = {'x_num_past': torch.randn(B, Lb, 1), 'y': torch.randn(B, H, 1), 'idx_target': torch.tensor([[0]]*B)}
+    seen = {}
+    orig = m.encoder.forward
+    def spy(*a, keep=None, **kw):
+        seen['keep'] = keep
+        return orig(*a, keep=keep, **kw)
+    monkeypatch.setattr(m.encoder, 'forward', spy)
+    n_p = m.n_p
+    n_hide = round(0.4*n_p)
+    for seed in range(20):
+        torch.manual_seed(seed)
+        m._masked_loss(b, m._prepare(b))
+        vis = seen['keep']
+        assert vis.shape[1] == n_p-n_hide
+        for row in vis.tolist():
+            hid = sorted(set(range(n_p))-set(row))
+            runs, cur = [], 1
+            for a, c in zip(hid, hid[1:]):
+                if c == a+1: cur += 1
+                else: runs.append(cur); cur = 1
+            runs.append(cur)
+            ##at most one block is cut short by n_hide, plus the two edge blocks cut by the offset
+            assert sum(r < mb for r in runs) <= 3, (row, runs)

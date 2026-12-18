@@ -12,7 +12,8 @@
 ## pretrain_task='masked' replaces the latent forecast with I-JEPA masked prediction over the whole window: a random
 ## mask_ratio of the past patches plus all the future patches are hidden, the encoder sees only the visible past
 ## patches, a separate bidirectional mask predictor (mask token + position + the patch's known covariates) predicts
-## the EMA states of the hidden ones. 'both' = masked + latent forecast. The mask predictor is used only in pretraining.
+## the EMA states of the hidden ones (mask_block>1: contiguous blocks of patches instead of scattered ones).
+## 'both' = masked + latent forecast. The mask predictor is used only in pretraining.
 ## latent_target='sigreg' (LeJEPA, Balestriero & LeCun 2025): no EMA and no stop-gradient, the targets are the states of
 ## the online encoder on the true window and SIGReg pulls the encoder states toward an isotropic Gaussian (anti-collapse).
 ## anchor_weight>0 (Phys-JEPA style): the first anchor_dims of every state (past encoder states and predicted future
@@ -21,7 +22,8 @@
 ## Data leakage guarantees (tested in tests/test_jepa.py):
 ##   - forward() (used by validation and inference) never reads batch['y']: the future observations only enter the
 ##     EMA target encoder, inside _compute_step_loss, in training mode;
-##   - predictor and state encoder are causal over patches: z_hat_h depends on the past and on a_<=h only;
+##   - the state encoder is causal over patches; the predictor too by default (z_hat_h depends on the past and on
+##     a_<=h only), with predictor_causal=False it sees all the future actions (known covariates, not y: no leakage);
 ##   - the normalisation / anchoring of the targets uses the PAST window only (last value, or mean/std);
 ##   - the model refuses a target among the future variables (idx_target_future) and shifted future windows.
 
@@ -137,6 +139,7 @@ class JEPA(Base):
                  dropout_rate:float=0.1,
                  n_context_tokens:int=4,
                  rollout:str='causal',
+                 predictor_causal:bool=True,
                  jepa_weight:float=1.0,
                  var_weight:float=0.0,
                  ema_decay:float=0.996,
@@ -144,6 +147,7 @@ class JEPA(Base):
                  finetune_freeze:str='none',
                  pretrain_task:str='forecast',
                  mask_ratio:float=0.4,
+                 mask_block:int=1,
                  ema_decay_end:Union[float,None]=None,
                  latent_target:str='ema',
                  sigreg_weight:float=0.05,
@@ -178,6 +182,11 @@ class JEPA(Base):
             n_context_tokens (int): how many of the last past states the predictor attends to.
             rollout (str): 'causal' = one-shot causal transformer over [context, a_1..a_H] (default);
                 'recurrent' = z_h = z_{h-1} + f(z_{h-1}, a_h), starting from the last past state.
+                With rollout='causal' and n_context_tokens >= the number of past patches the predictor attends to
+                every past state.
+            predictor_causal (bool): rollout='causal' only. True (default) = causal mask over [context, a_1..a_H];
+                False = bidirectional attention, every future patch sees the actions (known covariates) of ALL the
+                future patches. No leakage (y never enters forward), but z_hat_h is no longer causal in a.
             jepa_weight (float): weight of the latent prediction loss. 0 = same network trained on y only (ablation).
             var_weight (float): weight of a VICReg-style variance hinge on the predicted states (anti-collapse), 0 = off.
             ema_decay (float): momentum of the EMA target encoder.
@@ -195,6 +204,9 @@ class JEPA(Base):
                 The latent loss is used in pretraining whatever jepa_weight is.
             mask_ratio (float): fraction of the past patches hidden at each pretraining step (pretrain_task
                 masked / both); at least one past patch stays visible.
+            mask_block (int): masked pretraining, length in patches of the hidden blocks. 1 (default) = scattered
+                random patches; >1 = contiguous blocks of mask_block patches (random offset, the last block may be
+                shorter), so that a hidden patch cannot be interpolated from its neighbours.
             ema_decay_end (float, optional): if given (and pretrain_steps>0), the EMA momentum grows linearly from
                 ema_decay to ema_decay_end over the pretraining and stays there (I-JEPA uses 0.996 -> 1.0).
             latent_target (str): how the latent targets are built and collapse is prevented. 'ema' (default) = EMA
@@ -231,6 +243,9 @@ class JEPA(Base):
         self.patch_len = P
         self.d_model = d_model
         self.rollout = rollout
+        self.predictor_causal = bool(predictor_causal)
+        if not self.predictor_causal and rollout!='causal':
+            beauty_string('JEPA: predictor_causal=False has no effect with rollout=recurrent','info',True)
         self.jepa_weight = jepa_weight
         self.var_weight = var_weight
         self.ema_decay = ema_decay
@@ -241,6 +256,8 @@ class JEPA(Base):
         assert 0.0<=mask_ratio<1.0, f'mask_ratio must be in [0, 1), got {mask_ratio}'
         self.pretrain_task = pretrain_task
         self.mask_ratio = mask_ratio
+        assert int(mask_block)>=1, f'mask_block must be >= 1, got {mask_block}'
+        self.mask_block = int(mask_block)
         self.ema_decay_end = ema_decay_end
         assert latent_target in ('ema','sigreg'), f'latent_target must be ema or sigreg, got {latent_target}'
         self.latent_target = latent_target
@@ -429,7 +446,7 @@ class JEPA(Base):
         a = self.act_proj(f['act'])                                              # B x n_f x d
         if self.rollout=='causal':
             seq = torch.cat([self.ctx_proj(s[:, -self.n_ctx:]), a], 1) + self.pred_pos
-            z = self.predictor(seq, causal=True)[:, self.n_ctx:]
+            z = self.predictor(seq, causal=self.predictor_causal)[:, self.n_ctx:]
         else:
             z = s[:, -1]
             out = []
@@ -500,7 +517,16 @@ class JEPA(Base):
         B, n_p, N = f['B'], self.n_p, self.n_p+self.n_f
         dev = self.device
         n_hide = min(n_p-1, max(1, round(self.mask_ratio*n_p))) if self.mask_ratio>0 else 0
-        perm = torch.rand(B, n_p, device=dev).argsort(1)
+        if self.mask_block>1:
+            ##contiguous blocks: patch k is in block (k+off)//mask_block, blocks are hidden in random order, patches in
+            ##position order inside a block -> the first n_hide of perm are whole blocks plus one partial block
+            k = torch.arange(n_p, device=dev).unsqueeze(0)
+            off = torch.randint(0, self.mask_block, (B, 1), device=dev)
+            bid = (k+off)//self.mask_block
+            rank = torch.rand(B, n_p//self.mask_block+2, device=dev).argsort(1).argsort(1)
+            perm = (rank.gather(1, bid)*n_p+k).argsort(1)
+        else:
+            perm = torch.rand(B, n_p, device=dev).argsort(1)
         vis = perm[:, n_hide:].sort(1).values
         hide = torch.cat([perm[:, :n_hide].sort(1).values, torch.arange(n_p, N, device=dev).expand(B, -1)], 1)
         ctx = self.encoder(f['obs_past'], f['kcat_past'], f['pcat_past'], keep=vis)        # B x K x d
